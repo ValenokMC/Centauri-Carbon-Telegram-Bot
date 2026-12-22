@@ -2,7 +2,8 @@
 """Phone-sized keyboards, safe status HTML, and picture-cache integration."""
 import pytest
 
-from centauri_bot import backend, handlers, storage, ui
+from centauri_bot import backend, handlers, moonraker, storage, ui
+from centauri_bot.telegram_api import TelegramAPI
 
 from conftest import status
 
@@ -39,8 +40,9 @@ def test_status_escapes_dynamic_html_and_shows_progress_once():
     assert "A &lt;b&gt;&amp;B.gcode" in stopped
 
 
-def test_unknown_time_left_is_not_reported_as_one_minute():
-    payload = status(13, "demo.gcode", progress=0, ticks=0, total_ticks=0)
+@pytest.mark.parametrize("code", [13, 5, 6])
+def test_unknown_time_left_is_not_reported_as_one_minute(code):
+    payload = status(code, "demo.gcode", progress=0, ticks=0, total_ticks=0)
     text = ui.render(payload, True, "Demo")
 
     assert "ещё уточняется" in text
@@ -70,16 +72,17 @@ def test_layer_zero_with_rising_targets_is_heating():
 
 
 @pytest.mark.parametrize("code,raw,russian", [
-    (13, "printing", "печатает"),
-    (6, "paused", "на паузе"),
-    (0, "idle", "свободен"),
+    (13, "printing", "Печатает"),
+    (6, "paused", "Пауза"),
+    (0, "idle", "Ожидание"),
 ])
 def test_english_state_names_are_localized(code, raw, russian):
-    payload = status(code, "demo.gcode" if code else "", status_name=raw)
+    payload = status(code, "demo.gcode" if code else "")
+    payload["PrintInfo"]["status_name"] = raw
     text = ui.render(payload, True, "Demo")
 
-    assert russian in text
-    assert "· %s" % raw not in text
+    icon = {13: "🖨", 6: "⏸", 0: "💤"}[code]
+    assert text.splitlines()[0] == f"{icon} <b>Demo</b> · {russian}"
 
 
 def test_printing_keyboard_has_four_compact_rows():
@@ -122,6 +125,7 @@ def test_tools_menu_groups_full_width_buttons_in_pairs():
         ["🩺 Диагностика", "🌀 Вентиляторы"],
         ["🗺 Карта стола", "🧾 История"],
         ["🧩 Макросы", "📂 Файлы"],
+        ["ℹ️ Подробнее"],
         ["🧰 Уже смазал"],
         ["ℹ️ О проекте", "⬅️ Назад"],
     ]
@@ -214,3 +218,77 @@ def test_objects_use_cached_picture_without_redrawing(bot, monkeypatch):
     assert "Объекты текущей печати" in bot.api.edited[-1][2]
     assert remembered[0][0] == "objects-key"
     assert remembered[0][1]["ok"] is True
+
+
+def test_shutdown_overrides_heating_and_stale_preparing_flag():
+    payload = moonraker.normalize_status({
+        "webhooks": {"state": "shutdown"},
+        "print_stats": {"state": "printing", "filename": "demo.gcode",
+                        "info": {"current_layer": 0}},
+        "heater_bed": {"temperature": 20, "target": 60},
+    })
+    info = payload["PrintInfo"]
+    assert info["Status"] == 77
+    assert info["Preparing"] is False
+    for flag in (False, True):
+        info["Preparing"] = flag
+        text = ui.render(payload, True, "Demo")
+        assert "Аварийная остановка" in text.splitlines()[0]
+        assert "прогрев" not in text.lower()
+
+
+def test_object_map_marks_current_part_only_in_list():
+    text = ui.objects_text({"Objects": ["A", "B"], "CurrentObject": "B",
+                            "Shapes": {"B": []}})
+    assert "▶️" in text and "рамк" not in text.lower()
+
+
+@pytest.mark.parametrize("code,action", [(13, "ask:pause"), (6, "ask:resume")])
+def test_controls_without_filename_and_schedule_in_tools(code, action):
+    payload = cosmos_status(code)
+    assert action in callbacks(ui.kb_main(payload))
+    assert "plan" in callbacks(ui.kb_tools(payload))
+    assert "plan" not in callbacks(ui.kb_tools(payload, can_schedule=False))
+    assert "plan" not in callbacks(ui.kb_tools(status(code)))
+    assert "details" in callbacks(ui.kb_tools(status(0)))
+
+
+def test_help_filters_commands_and_buttons():
+    stock, _ = ui.help_screen()
+    full, _ = ui.help_screen(backend_name=backend.MOONRAKER, can_schedule=True)
+    limited, _ = ui.help_screen(allowed={backend.HISTORY}, backend_name=backend.MOONRAKER)
+    for token in ("/diag", "/mesh", "/history", "/macros", "/plan", "диагностика",
+                  "карта стола", "история", "макросы", "вентиляторы"):
+        assert token not in stock
+        assert token in full
+        assert (token in limited) == (token in ("/history", "история"))
+
+
+@pytest.mark.parametrize("method", ["send_message", "edit_message"])
+@pytest.mark.parametrize("outcome", ["success", "failure", "not modified"])
+def test_rejected_photo_id_retries_once(bot, monkeypatch, method, outcome):
+    mesh = {"profile": "default", "points": [[0.0, 0.1], [0.2, 0.3]]}
+    bot.bed_mesh = lambda: (True, mesh)
+    monkeypatch.setattr(handlers.heightmap, "render", lambda points: b"png")
+    png, key = bot.cached_mesh_photo(mesh)
+    bot.remember_photo_file_id(key, {"photo": [{"file_id": "old"}]})
+    attempts = []
+
+    def deliver(*args, photo, **kwargs):
+        attempts.append(photo)
+        if isinstance(photo, str) or outcome != "success":
+            return {"ok": False, "description": outcome}
+        return {"ok": True, "result": {"message_id": 42, "photo": [{"file_id": "new"}]}}
+
+    monkeypatch.setattr(bot.api, method, deliver)
+    handlers.show_mesh(bot, OWNER, mid=42, force_new=method == "send_message")
+    assert attempts == (["old"] if outcome == "not modified" else ["old", png])
+    assert not bot.api.sent and not bot.api.edited
+    assert bot.cached_mesh_photo(mesh)[0] == {
+        "success": "new", "failure": png, "not modified": "old"}[outcome]
+
+
+@pytest.mark.parametrize("wrap", [bytearray, memoryview])
+def test_png_attachment_accepts_bytes_like_objects(wrap):
+    photo = wrap(b"\x89PNG\r\n\x1a\n")
+    assert TelegramAPI._attachment(photo) == ("map.png", photo, "image/png")

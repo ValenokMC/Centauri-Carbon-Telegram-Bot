@@ -30,19 +30,10 @@ FAN_LEVELS = (0, 25, 50, 75, 100)
 FAN_HUMAN = {"ModelFan": "обдув детали", "BoxFan": "вытяжка",
              "AuxiliaryFan": "приток"}
 
-STATE_NAMES_RU = {
-    "idle": "свободен",
-    "homing": "базируется",
-    "pausing": "встаёт на паузу",
-    "paused": "на паузе",
-    "stopping": "останавливается",
-    "stopped": "остановлен",
-    "ready": "готов",
-    "resuming": "продолжает",
-    "printing": "печатает",
-    "heating": "Прогрев",
-    "preparing": "подготовка",
-    "calibrating": "калибруется",
+STATE_CODES = {
+    "idle": 0, "homing": 1, "pausing": 5, "paused": 6, "stopping": 7,
+    "stopped": 8, "ready": 9, "resuming": 12, "printing": ps.STATUS_PRINTING,
+    "heating": 16, "preparing": 18, "calibrating": 21,
 }
 
 MACRO_UI = {
@@ -245,9 +236,11 @@ def stall_header(status, code):
 # ------------------------------------------------------------------ status text
 
 def _is_preparing(status, print_info, code):
+    if code != ps.STATUS_PRINTING:
+        return False
     if print_info.get("Preparing"):
         return True
-    if (code != ps.STATUS_PRINTING or print_info.get("CurrentLayer") != 0
+    if (print_info.get("CurrentLayer") != 0
             or (print_info.get("Progress") or 0) != 0):
         return False
     nozzle_heating = ((status.get("TempTargetNozzle") or 0)
@@ -282,7 +275,10 @@ def render(status, online, printer_name, header="", detailed=False,
     code = print_info.get("Status")
     fallback_name, icon = ps.state_meta(code)
     raw_name = print_info.get("status_name") or fallback_name
-    name = STATE_NAMES_RU.get(str(raw_name).strip().lower(), str(raw_name))
+    alias = STATE_CODES.get(str(raw_name).strip().lower())
+    name = ps.state_meta(alias)[0] if alias is not None else str(raw_name)
+    if code == ps.STATUS_KLIPPY_ERROR:
+        name = fallback_name
     preparing = _is_preparing(status, print_info, code)
 
     # An unknown code on an unfinished job is almost certainly a pause or a
@@ -365,7 +361,7 @@ def render(status, online, printer_name, header="", detailed=False,
     # -- the important part: right against the buttons --------------------
     if filename:
         left = (print_info.get("TotalTicks") or 0) - (print_info.get("CurrentTicks") or 0)
-        remaining = ("уточняется" if code == ps.STATUS_PRINTING and left <= 0
+        remaining = ("уточняется" if code in ps.STATUS_PAUSED | {ps.STATUS_PRINTING} and left <= 0
                      else hhmm(left))
         if preparing:
             remaining += " (+прогрев)"
@@ -398,6 +394,15 @@ def _visible_actions(status, allowed):
     return allowed
 
 
+def _job_busy(print_info):
+    code = print_info.get("Status")
+    if code == ps.STATUS_PRINTING or code in ps.STATUS_PAUSED:
+        return True
+    # Completed and cancelled jobs may retain a stale filename.
+    return (bool(print_info.get("Filename")) and code not in ps.STATUS_DONE
+            and code not in (None, 0, ps.STATUS_KLIPPY_ERROR))
+
+
 def kb_main(status, allow_control=True, detailed=False, maintenance=(False, False),
             allowed=None, scheduled=0):
     """A short phone keyboard; secondary actions live in ``kb_tools``."""
@@ -406,10 +411,7 @@ def kb_main(status, allow_control=True, detailed=False, maintenance=(False, Fals
     code = print_info.get("Status")
     printing = code == ps.STATUS_PRINTING
     paused = code in ps.STATUS_PAUSED
-    # A cancelled/completed Moonraker job can retain its old filename and
-    # layer number indefinitely. Controls must follow the live state instead.
-    busy = (bool(print_info.get("Filename")) and code not in ps.STATUS_DONE
-            and code not in (None, 0, 77))
+    busy = _job_busy(print_info)
     if allowed is None:
         allowed = (backend.SDCP_CONTROL_ACTIONS | backend.READ_ACTIONS
                    if allow_control else backend.READ_ACTIONS)
@@ -469,7 +471,7 @@ def kb_main(status, allow_control=True, detailed=False, maintenance=(False, Fals
 
 
 def kb_tools(status=None, allow_control=True, allowed=None,
-             maintenance=(False, False)):
+             maintenance=(False, False), can_schedule=None):
     """Secondary actions, capped at two full-width buttons per phone row."""
     status = status or {}
     if allowed is None:
@@ -501,6 +503,14 @@ def kb_tools(status=None, allow_control=True, allowed=None,
         row.append({"text": "📂 Файлы", "callback_data": "files"})
     if row:
         rows.append(row)
+
+    busy = _job_busy(status.get("PrintInfo") or {})
+    if can_schedule is None:
+        can_schedule = "Moonraker" in status and backend.START in allowed
+    if can_schedule and busy:
+        rows.append([{"text": "⏰ Расписание", "callback_data": "plan"}])
+    elif backend.FILES in allowed and not busy:
+        rows.append([{"text": "ℹ️ Подробнее", "callback_data": "details"}])
 
     show_maint, _due = maintenance
     if show_maint:
@@ -598,8 +608,7 @@ def objects_text(state):
         lines.append("Уже убраны: %s" % ", ".join(
             html.escape(labels[name]) for name in names if name in excluded))
     if state.get("Shapes"):
-        lines.append("\nНомера на кнопках — те же, что на схеме стола. "
-                     "Синяя рамка — модель, которая печатается сейчас.")
+        lines.append("\nНомера на кнопках — те же, что на схеме стола.")
     lines.append("\nВыбранная модель больше печататься не будет; уже напечатанная часть останется на столе.")
     return "\n".join(lines)
 
@@ -852,13 +861,7 @@ def bed_calibration_text():
 HELP_TEXT_HEADER = (
     "<b>Что умею</b>\n\n"
     "/status — состояние со снимком и кнопками\n"
-    "/snap — только кадр с камеры\n"
-    "/files — файлы на принтере\n"
-    "/plan — запланированные печати\n"
-    "/diag — диагностика COSMOS\n"
-    "/mesh — карта высот стола\n"
-    "/history — история печатей\n"
-    "/macros — макросы COSMOS\n"
+    "{commands}"
     "/help — эта справка\n\n"
     "<b>Кнопки под статусом</b>\n"
 )
@@ -877,11 +880,13 @@ HELP_TEXT_FOOTER = (
 )
 
 
-def help_screen(allow_control=True, allowed=None, can_schedule=False):
+def help_screen(allow_control=True, allowed=None, can_schedule=False, backend_name=backend.SDCP):
     """Text and keyboard for /help — the permanent home of the support button."""
     if allowed is None:
         allowed = (backend.SDCP_CONTROL_ACTIONS | backend.READ_ACTIONS
                    if allow_control else backend.READ_ACTIONS)
+    if backend_name != backend.MOONRAKER:
+        allowed = _visible_actions({}, frozenset(allowed)) - {backend.FANS}
     names = ["обновить", "подробнее"]
     if backend.PAUSE in allowed or backend.RESUME in allowed:
         names.append("пауза/продолжить")
@@ -895,7 +900,8 @@ def help_screen(allow_control=True, allowed=None, can_schedule=False):
         names.append("скорость")
     if backend.TEMPERATURE in allowed:
         names.append("нагрев")
-    names.append("файлы")
+    if backend.FILES in allowed:
+        names.append("файлы")
     if backend.DIAGNOSTICS in allowed:
         names.append("диагностика COSMOS")
     if backend.HEIGHT_MAP in allowed:
@@ -910,7 +916,18 @@ def help_screen(allow_control=True, allowed=None, can_schedule=False):
         names.append("вентиляторы")
     buttons = " · ".join(names) + "\n"
     note = HELP_SCHEDULE_NOTE if can_schedule else ""
-    return (HELP_TEXT_HEADER + buttons + HELP_TEXT_FOOTER + note,
+    commands = [
+        (backend.SNAPSHOT, "/snap — только кадр с камеры"),
+        (backend.FILES, "/files — файлы на принтере"),
+        (backend.DIAGNOSTICS, "/diag — диагностика COSMOS"),
+        (backend.HEIGHT_MAP, "/mesh — карта высот стола"),
+        (backend.HISTORY, "/history — история печатей"),
+        (backend.MACROS, "/macros — макросы COSMOS"),
+    ]
+    lines = "".join(line + "\n" for action, line in commands if action in allowed)
+    if can_schedule:
+        lines += "/plan — запланированные печати\n"
+    return (HELP_TEXT_HEADER.format(commands=lines) + buttons + HELP_TEXT_FOOTER + note,
             support.help_keyboard())
 
 

@@ -113,9 +113,21 @@ def _show_cached_photo(bot, chat, mid, is_photo, force_new, text, keyboard,
     with bot.main_lock:
         tracked_mid = storage.message_id()
         target_mid = None if force_new else (tracked_mid or mid)
+
+        def deliver(image):
+            if target_mid:
+                return bot.api.edit_message(chat, target_mid, text, keyboard=keyboard,
+                                            photo=image, is_photo=is_photo)
+            return bot.api.send_message(chat, text, keyboard=keyboard, photo=image)
+
+        resp = deliver(photo)
+        reused = isinstance(photo, str)
+        if reused and not resp.get("ok") and "not modified" not in str(resp.get("description")):
+            png = bot.invalidate_photo_cache(cache_key)
+            if not png:
+                return None
+            resp = deliver(png)
         if target_mid:
-            resp = bot.api.edit_message(chat, target_mid, text, keyboard=keyboard,
-                                        photo=photo, is_photo=is_photo)
             if resp.get("ok") or "not modified" in str(resp.get("description")):
                 storage.set_message_id(target_mid)
                 remember(cache_key, resp)
@@ -124,7 +136,9 @@ def _show_cached_photo(bot, chat, mid, is_photo, force_new, text, keyboard,
                         bot.api.delete_message(chat, stale_mid)
                 return target_mid
 
-        resp = bot.api.send_message(chat, text, keyboard=keyboard, photo=photo)
+            if reused:
+                return None
+            resp = bot.api.send_message(chat, text, keyboard=keyboard, photo=photo)
         if not resp.get("ok"):
             return None
         new_mid = resp["result"]["message_id"]
@@ -282,7 +296,7 @@ def handle_callback(bot, query):
         bot.api.answer_callback(query["id"])
         text, keyboard = ui.help_screen(
             bot.cfg.get("allow_control", True), allowed=bot.allowed_actions(),
-            can_schedule=bot.schedule_available())
+            can_schedule=bot.schedule_available(), backend_name=bot.backend_name)
         bot.api.edit_message(chat, mid, text, keyboard=keyboard, is_photo=is_photo)
         return
 
@@ -444,7 +458,7 @@ def _submenu(bot, which):
     if which == "tools":
         show, _line, due = bot.maintenance_view()
         return ui.kb_tools(status, allowed=bot.allowed_actions(),
-                           maintenance=(show, due))
+                           maintenance=(show, due), can_schedule=bot.schedule_available())
     return bot.keyboard()
 
 
@@ -823,7 +837,7 @@ def handle_message(bot, message):
     elif text.startswith("/help") or text.startswith("/start"):
         body, keyboard = ui.help_screen(
             bot.cfg.get("allow_control", True), allowed=bot.allowed_actions(),
-            can_schedule=bot.schedule_available())
+            can_schedule=bot.schedule_available(), backend_name=bot.backend_name)
         bot.api.send_message(chat, body, keyboard=keyboard)
         _maybe_help_reminder(bot, chat)
         return

@@ -200,7 +200,7 @@ class TelegramAPI:
 
     @staticmethod
     def _attachment(photo):
-        if photo.startswith(b"\x89PNG\r\n\x1a\n"):
+        if bytes(photo).startswith(b"\x89PNG\r\n\x1a\n"):
             return ("map.png", photo, "image/png")
         return ("snap.jpg", photo)
 

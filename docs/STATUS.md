@@ -19,25 +19,22 @@ Last updated: 2026-12-22. Also see [`CHANGELOG.md`](../CHANGELOG.md) and
 
 ## Work in progress
 
-- `fix/core-eta-moonraker`: print outcome and status-label fixes, local-time
-  handling, Moonraker ETA recovery, pause-aware estimates and camera credential
-  protection.
-- `fix/app-faster-pictures`: bounded Telegram upload retries, background camera
-  capture, generated-image caching and Telegram `file_id` reuse.
-- `fix/mobile-ui-ux`: HTML-safe status text, explicit heating state, compact
-  two-column mobile keyboards and the Tools submenu. Its handler integration can
-  use the picture-cache methods when available and renders directly without them.
+- `fix/audit-eta-reliability-ui` combines print outcome and status fixes,
+  local-time handling, pause-aware Moonraker ETA recovery, camera credential
+  protection, background capture and bounded Telegram retries.
+- The mobile UI prioritizes Klipper shutdown over heating, uses shared status
+  labels, and filters help by backend permissions. Tools restores details and
+  scheduling. Cached maps retain their PNG for one retry after a rejected ID.
 
 ## Next steps
 
-1. Run the complete test suite and public-safety scan on each integration PR,
-   then squash-merge the three fix branches through green CI.
+1. Run CI on the combined branch before squash-merging its integration PR.
 2. Exercise the merged UI on a phone during idle, heating, printing and paused
    states, including old-message callbacks and repeated bed/object pictures.
 3. Cut a clean `v1.2.x` / `v1.3.0` public release after the merged unreleased
    changes are verified together.
-4. Close or rebase the older `fix/faster-pictures` PR #12 if the new focused
-   picture branch supersedes it; keep it independent of the reverted widget.
+4. Close or rebase the older `fix/faster-pictures` PR #12 if the combined
+   branch supersedes it; keep it independent of the reverted widget.
 
 ## Open questions
 

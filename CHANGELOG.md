@@ -90,9 +90,11 @@ this project uses [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
-- The mobile status keyboard keeps the main print controls to four compact rows
-  and moves diagnostics, fans, bed mesh, history, macros, maintenance and project
-  information into a two-column Tools menu. Stock SDCP no longer advertises
+- With full controls, printing uses four rows for refresh/details, pause/stop,
+  light/speed and heating/Tools. A separate object-removal row appears when
+  permitted with multiple active objects. Restricted controls can reduce the
+  row count. The two-column Tools menu includes details when idle and scheduling
+  during printing when available. Stock SDCP no longer advertises
   COSMOS-only actions, and all previous callback actions remain accepted.
 - Bed-mesh and object-map images are cached by their source data. Telegram photo
   ids are reused after the first upload, with fresh rendering as a compatibility

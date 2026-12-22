@@ -373,10 +373,20 @@ class Bot(object):
         # Serialize drawing independently of polling and printer commands.
         with self.picture_lock:
             if key not in self.picture_cache:
-                self.picture_cache[key] = render()
+                self.picture_cache[key] = (render(), None)
                 if len(self.picture_cache) > 8:
                     del self.picture_cache[next(iter(self.picture_cache))]
-            return self.picture_cache[key], key
+            png, file_id = self.picture_cache[key]
+            return file_id or png, key
+
+    def invalidate_photo_cache(self, cache_key):
+        """Keep the rendered PNG for one upload if Telegram drops its file id."""
+        with self.picture_lock:
+            if cache_key not in self.picture_cache:
+                return None
+            png, _ = self.picture_cache[cache_key]
+            self.picture_cache[cache_key] = (png, None)
+            return png
 
     def cached_mesh_photo(self, result):
         points = tuple(tuple(row) for row in result["points"])
@@ -401,7 +411,7 @@ class Bot(object):
             item.get("width", 0) * item.get("height", 0), item.get("file_size", 0)))
         with self.picture_lock:
             if cache_key in self.picture_cache:
-                self.picture_cache[cache_key] = largest["file_id"]
+                self.picture_cache[cache_key] = (self.picture_cache[cache_key][0], largest["file_id"])
 
     def _maybe_prerender_objects(self, status):
         info = status.get("PrintInfo") or {}

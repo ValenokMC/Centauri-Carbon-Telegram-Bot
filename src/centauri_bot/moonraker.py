@@ -218,7 +218,7 @@ def normalize_status(objects, estimated_time=0):
     heating = (_number(bed.get("target")) - _number(bed.get("temperature")) > 3
                or _number(extruder.get("target")) - _number(extruder.get("temperature")) > 5)
     print_info = {
-        "Preparing": (print_state == "printing" and layer == 0
+        "Preparing": (code == 13 and klippy_state == "ready" and layer == 0
                       and (elapsed < 15 or (progress == 0 and heating))),
         "Status": code,
         "Progress": progress,
