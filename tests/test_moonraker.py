@@ -349,10 +349,10 @@ def test_remaining_time_comes_from_the_file_profile_once_it_is_loaded(monkeypatc
 
     first = moonraker.normalize_status(objects)
     client._refine_remaining(objects, first)
-    assert started == [("parts/cube.gcode",)]
+    assert started == [(client._eta_job,)]
     assert first["PrintInfo"]["TotalTicks"] == 2400      # old estimate until loaded
 
-    client._load_profile("parts/cube.gcode")
+    client._load_profile(*started[0])
     request, _ = fake.requests[0]
     assert request.full_url == "http://printer.local/server/files/gcodes/parts/cube.gcode"
     objects["print_stats"]["print_duration"] = 3600
@@ -365,4 +365,98 @@ def test_remaining_time_comes_from_the_file_profile_once_it_is_loaded(monkeypatc
 
     idle = moonraker.normalize_status({"print_stats": {"state": "standby"}})
     client._refine_remaining({}, idle)
-    assert client._eta_job == ("", None)
+    assert client._eta_job is None
+
+
+@pytest.mark.parametrize("url, authenticated", [
+    ("/snapshot", True),
+    ("https://PRINTER.local:443/snapshot", True),
+    ("http://printer.local/snapshot", False),
+    ("https://printer.local:8080/snapshot", False),
+    ("https://camera.example/snapshot", False),
+])
+def test_camera_key_is_bound_to_origin_and_never_forwarded(url, authenticated):
+    fake = FakeOpener([b"\xff\xd8\xff\xd9"])
+    client = moonraker.Client("https://printer.local", api_key="dummy",
+                              camera_url=url, allow_external_camera=True, opener=fake)
+    client.grab_frame()
+    request, _ = fake.requests[0]
+    assert request.has_header("X-api-key") is authenticated
+    assert "X-api-key" not in request.headers
+
+
+@pytest.mark.parametrize("state, layer, elapsed, progress, bed, nozzle, expected", [
+    ("printing", 0, 14, 1, 60, 215, True),
+    ("printing", 0, 15, 0, 57, 210, False),
+    ("printing", 0, 60, 0, 56, 215, True),
+    ("printing", 0, 60, 0, 60, 209, True),
+    ("printing", 0, 60, 1, 20, 20, False),
+    ("printing", 1, 1, 0, 20, 20, False),
+    ("paused", 0, 1, 0, 20, 20, False),
+])
+def test_preparing(state, layer, elapsed, progress, bed, nozzle, expected):
+    objects = printing_objects()
+    objects["print_stats"].update(state=state, print_duration=elapsed,
+                                  info={"current_layer": layer})
+    objects["virtual_sdcard"]["progress"] = progress / 100
+    objects["display_status"] = {}
+    objects["heater_bed"]["temperature"] = bed
+    objects["extruder"]["temperature"] = nozzle
+    assert moonraker.normalize_status(objects)["PrintInfo"]["Preparing"] is expected
+
+
+def test_metadata_retry_and_job_boundaries(monkeypatch):
+    client = moonraker.Client("http://printer.local")
+    objects = printing_objects()
+    calls = []
+    clock = 0
+
+    def query(path):
+        if path.startswith("/printer/"):
+            return {"status": objects}
+        calls.append(path)
+        if len(calls) == 1:
+            raise moonraker.MoonrakerOffline()
+        return {"estimated_time": 2000 * len(calls)}
+
+    monkeypatch.setattr(moonraker.time, "monotonic", lambda: clock)
+    monkeypatch.setattr(client, "_json", query)
+    client.status()
+    clock = 29
+    client.status()
+    assert len(calls) == 1
+    clock = 30
+    assert client.status()["PrintInfo"]["TotalTicks"] == 4000
+    objects["print_stats"]["state"] = "paused"
+    client.status()
+    objects["print_stats"]["state"] = "complete"
+    client.status()
+    assert len(calls) == 2
+    objects["print_stats"]["state"] = "printing"
+    assert client.status()["PrintInfo"]["TotalTicks"] == 6000
+    objects["print_stats"]["filename"] = "next.gcode"
+    assert client.status()["PrintInfo"]["TotalTicks"] == 8000
+
+
+@pytest.mark.parametrize("error", [OSError, moonraker.MoonrakerOffline, None])
+def test_profile_retry_limits(monkeypatch, error):
+    client = moonraker.Client("http://printer.local")
+    objects = printing_objects()
+    calls = []
+
+    def lines(filename):
+        calls.append(clock)
+        if error:
+            raise error()
+        return [b"G1 X1\n"]
+
+    class InlineThread:
+        def __init__(self, target, args, daemon):
+            self.start = lambda: target(*args)
+
+    monkeypatch.setattr(client, "_gcode_lines", lines)
+    monkeypatch.setattr(moonraker.threading, "Thread", InlineThread)
+    monkeypatch.setattr(moonraker.time, "monotonic", lambda: clock)
+    for clock in (0, 59, 60, 119, 120, 180):
+        client._refine_remaining(objects, moonraker.normalize_status(objects))
+    assert calls == ([0, 60, 120] if error else [0])

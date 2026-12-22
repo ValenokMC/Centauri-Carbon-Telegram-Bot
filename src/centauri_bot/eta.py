@@ -129,12 +129,15 @@ class Estimator(object):
             return None
         return actual / slicer
 
-    def _whole_job_pace(self, elapsed, position):
-        done = self.profile.total - self.profile.remaining(position)
+    def _whole_job_pace(self, elapsed, position, excluded=()):
+        done = (self.profile.remaining(0, excluded)
+                - self.profile.remaining(position, excluded))
         return elapsed / done if done >= 5 * 60 and elapsed > 0 else None
 
-    def update(self, elapsed, position, speed=100, excluded=()):
+    def update(self, elapsed, position, speed=100, excluded=(), paused=False):
         """Seconds still to print. ``elapsed`` is Klipper's print_duration."""
+        if paused:
+            return int(self.profile.remaining(position, excluded) * (self.pace or 1.0))
         speed = speed or 100
         if self.speed is not None and speed != self.speed:
             # A new speed makes older samples describe a different machine.
@@ -143,7 +146,10 @@ class Estimator(object):
         self.speed = speed
         if self.samples and position < self.samples[-1][1]:
             self.samples.clear()          # the file was restarted
-        self.samples.append((elapsed, position))
+        # Repeated polls during a pause must not evict the pace window.
+        if (not self.samples or position != self.samples[-1][1]
+                or elapsed > self.samples[-1][0]):
+            self.samples.append((elapsed, position))
         while (len(self.samples) > 2
                and elapsed - self.samples[0][0] > PACE_WINDOW_SEC):
             self.samples.popleft()
@@ -155,6 +161,6 @@ class Estimator(object):
             # layer time do not scale - but the measured pace takes over soon.
             pace = self.pace_before * self.speed_before / float(speed)
         if pace is None:
-            pace = self._whole_job_pace(elapsed, position) or 1.0
+            pace = self._whole_job_pace(elapsed, position, excluded) or 1.0
         self.pace = max(PACE_LIMITS[0], min(PACE_LIMITS[1], pace))
         return int(self.profile.remaining(position, excluded) * self.pace)

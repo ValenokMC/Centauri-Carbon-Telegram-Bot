@@ -1,26 +1,44 @@
 # Centauri Carbon Telegram Bot — Project Status
 
-Last updated: 2026-12-11. Also see [`CHANGELOG.md`](../CHANGELOG.md) and [`docs/live-card-experiment.md`](live-card-experiment.md).
+Last updated: 2026-12-22. Also see [`CHANGELOG.md`](../CHANGELOG.md) and
+[`docs/live-card-experiment.md`](live-card-experiment.md).
 
 ## Current state
 
-- **Latest commit on `main`:** `5f111c8` (2026-11-10, PR #13: `Revert the live print card and record the experiment`).
-- **Latest public release:** `v1.1.3` (2026-10-26). Features merged after `1.1.3` (COSMOS/Moonraker backend, delayed print start, CloudTips support button, 48-hour message refresh) are on `main` under `[Unreleased]` in `CHANGELOG.md`.
-- **Live card experiment (`v1.2.0`):** Tested in PR #11 (`9c8e90a`) and reverted in PR #13 because Bot API 10.4 widget rendering had desktop/UX drawbacks (documented in `docs/live-card-experiment.md`).
+- **Latest commit on `main`:** `3bdd179` (2026-12-11, PR #14: multi-model agent
+  instructions and project status).
+- **Latest public release:** `v1.1.3` (2026-10-26). COSMOS/Moonraker support,
+  delayed print start, CloudTips, the 48-hour message-refresh fix and the fixes
+  listed under `[Unreleased]` still need a new release. The live-card `v1.2.0`
+  experiment was reverted in PR #13 because of desktop and phone UX drawbacks.
+- **OpenCentauri/COSMOS:** the Moonraker backend is covered by automated tests
+  and verified on a real first-generation Centauri Carbon. The compatibility
+  tables in both READMEs now reflect that hardware validation.
+- **Centauri Carbon 2:** still unsupported. The experimental MQTT stub and probe
+  require a real CC2 printer before full support can be implemented.
 
-## Where work stopped
+## Work in progress
 
-- **Open PR #12 (`fix/faster-pictures`):** Speeds up image delivery (40s → 1s), currently tied to the reverted widget branch and unmerged.
-- **Centauri Carbon 2 support (`feature/centauri-carbon-2`):** Experimental MQTT stub (`src/centauri_bot/mqtt.py`) and probe script (`tools/cc2-probe.py`); full CC2 support is unimplemented and requires a real CC2 printer for testing.
-- **README note:** `README.md` still marks OpenCentauri/COSMOS Moonraker hardware validation as pending, although the Moonraker backend is in active personal use.
+- `fix/audit-eta-reliability-ui` combines print outcome and status fixes,
+  local-time handling, pause-aware Moonraker ETA recovery, camera credential
+  protection, background capture and bounded Telegram retries.
+- The mobile UI prioritizes Klipper shutdown over heating, uses shared status
+  labels, and filters help by backend permissions. Tools restores details and
+  scheduling. Cached maps retain their PNG for one retry after a rejected ID.
 
 ## Next steps
 
-1. Verify current live instance state (if running on personal server/PC) and review whether `fix/faster-pictures` (PR #12) should be rebased onto `main` independently of the reverted live-card widget.
-2. Cut a clean `v1.2.x` / `v1.3.0` public release once post-1.1.3 features (`[Unreleased]`) are ready to ship.
-3. Update README COSMOS compatibility note when appropriate.
+1. Run CI on the combined branch before squash-merging its integration PR.
+2. Exercise the merged UI on a phone during idle, heating, printing and paused
+   states, including old-message callbacks and repeated bed/object pictures.
+3. Cut a clean `v1.2.x` / `v1.3.0` public release after the merged unreleased
+   changes are verified together.
+4. Close or rebase the older `fix/faster-pictures` PR #12 if the combined
+   branch supersedes it; keep it independent of the reverted widget.
 
 ## Open questions
 
-- Rebase `fix/faster-pictures` onto current `main` (without widgets) or close PR #12?
-- Should a new release tag be cut from current `main` (`COSMOS` + delayed print start)?
+- Should the next release be `v1.2.1` or `v1.3.0`, given that the live-card
+  `v1.2.0` line was reverted and the new release contains substantial features?
+- Can CC2 hardware time be arranged for protocol validation, or should the CC2
+  probe remain explicitly experimental for now?

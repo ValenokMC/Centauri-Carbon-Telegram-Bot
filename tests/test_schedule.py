@@ -174,3 +174,8 @@ def test_any_doubt_means_ask(change, word):
 def test_a_badly_late_start_asks():
     reasons = schedule.decide(job(), NOW + 3600, GOOD, 900)
     assert any("опоздал на 60 мин" in reason for reason in reasons)
+
+
+def test_local_now_uses_configured_zone_or_machine_time():
+    assert schedule.local_now(TZ, 0) == datetime.datetime(1970, 1, 1, 3, tzinfo=TZ)
+    assert schedule.local_now(now=NOW) == datetime.datetime.fromtimestamp(NOW)

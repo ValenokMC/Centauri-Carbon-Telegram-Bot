@@ -268,6 +268,7 @@ def test_a_reminder_goes_out_once_before_the_start(cosmos):
 def test_a_due_job_starts_when_everything_checks_out(cosmos):
     plan(cosmos)
     cosmos.clock_control.now = NOW + 3600 + 20
+    cosmos.status_time = cosmos.clock()
     cosmos.check_schedule()
     assert cosmos.moonraker.started == ["old.gcode"]
     assert storage.load_schedule() == []
@@ -284,6 +285,7 @@ def test_a_due_job_asks_instead_of_starting_when_in_doubt(cosmos, spoil, word):
     job = plan(cosmos)
     spoil(cosmos)
     cosmos.clock_control.now = NOW + 3600 + 20
+    cosmos.status_time = cosmos.clock()
     cosmos.check_schedule()
 
     assert cosmos.moonraker.started == []
@@ -303,6 +305,7 @@ def test_an_unreadable_history_counts_as_an_unknown_bed(cosmos):
     cosmos.moonraker.history = broken
     plan(cosmos)
     cosmos.clock_control.now = NOW + 3600 + 20
+    cosmos.status_time = cosmos.clock()
     cosmos.check_schedule()
     assert cosmos.moonraker.started == []
     assert "пустой ли стол" in cosmos.api.sent[-1][1]
@@ -312,6 +315,7 @@ def test_an_undelivered_question_is_asked_again_on_the_next_pass(cosmos):
     plan(cosmos)
     cosmos.moonraker.filament = False
     cosmos.clock_control.now = NOW + 3600 + 20
+    cosmos.status_time = cosmos.clock()
     cosmos.refresh_main = lambda **kwargs: None
     cosmos.check_schedule()
     assert not storage.load_schedule()[0]["asked"]
@@ -321,6 +325,7 @@ def test_the_owner_can_start_an_asked_job_after_a_fresh_confirmation(cosmos):
     plan(cosmos)
     cosmos.moonraker.filament = False
     cosmos.clock_control.now = NOW + 3600 + 20
+    cosmos.status_time = cosmos.clock()
     cosmos.check_schedule()
 
     handlers.handle_callback(cosmos, callback(data_of(cosmos.api.sent[-1][2], "schedrun:")[0]))
@@ -334,3 +339,45 @@ def test_the_owner_can_start_an_asked_job_after_a_fresh_confirmation(cosmos):
 
     handlers.handle_callback(cosmos, callback(confirm))
     assert cosmos.moonraker.started == ["old.gcode"]
+
+
+def test_cancel_during_history_check_prevents_start(cosmos):
+    job = plan(cosmos)
+    cosmos.clock_control.now = NOW + 3600
+    cosmos.status_time = cosmos.clock()
+
+    def cancel(limit=8):
+        cosmos.cancel_scheduled(job["id"])
+        return []
+
+    cosmos.moonraker.history = cancel
+    cosmos.check_schedule()
+    assert not cosmos.moonraker.started
+    assert not storage.load_schedule()
+    assert not cosmos.api.sent
+
+
+def test_status_expires_during_checks(cosmos):
+    plan(cosmos)
+    cosmos.clock_control.now = NOW + 3600
+    cosmos.status_time = cosmos.clock()
+
+    def slow(limit=8):
+        cosmos.clock_control.now += 31
+        return []
+
+    cosmos.moonraker.history = slow
+    cosmos.check_schedule()
+    assert not cosmos.moonraker.started
+    assert storage.load_schedule()[0]["asked"]
+
+
+def test_missing_or_invalid_status_cannot_start(cosmos):
+    plan(cosmos)
+    cosmos.clock_control.now = NOW + 3600
+    cosmos._handle_status(status(9))
+    assert cosmos.status_time == cosmos.clock()
+    cosmos._handle_status({})
+    cosmos.check_schedule()
+    assert not cosmos.moonraker.started
+    assert storage.load_schedule()[0]["asked"]

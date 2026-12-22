@@ -11,12 +11,15 @@ Only one instance of this may run at a time: Telegram allows exactly one
 long-polling consumer per token, and a second one silently steals updates from
 the first.
 """
+import datetime
+import json
 import logging
 import threading
 import time
 
 from . import backend
 from . import config as config_mod
+from . import heightmap, objectmap
 from . import moonraker
 from . import printer_state as ps
 from . import schedule
@@ -58,9 +61,19 @@ class Bot(object):
         self.main_lock = threading.Lock()
 
         self.status = None
+        self.status_time = None
+        self.picture_cache = {}
+        self.picture_lock = threading.Lock()
+        self.prerender_key = None
+        self.prerender_busy = False
+        self.frame_busy = False
+        self.frame_failed_at = None
+        self.frame_generation = 0
+        self.offline_log_time = None
+        self.offline_skipped = 0
         self.online = False
         self.ws = None
-        self.pending = {}          # RequestID -> Ack payload
+        self.pending = {}          # RequestID -> (arrival time, Ack payload)
         self.files = []
         self.file_info = {}
         self.cooldown_pending = False
@@ -316,18 +329,32 @@ class Bot(object):
                 if self._schedule_notice(text, ui.kb_schedule_job(job["id"])):
                     self._update_job(job["id"], reminded=True)
             elif schedule.is_due(job, now):
-                self._run_due_job(job, now, grace, tz)
+                self._run_due_job(job, grace, tz)
 
-    def _run_due_job(self, job, now, grace, tz):
-        reasons = schedule.decide(job, now, self.schedule_live(job), grace)
-        if not reasons:
-            ok, info = self.perform(backend.START, job["path"])
-            if ok:
-                self.cancel_scheduled(job["id"])
-                log.info("schedule: started %s", job["path"])
-                self._schedule_notice(self.render(ui.schedule_started_text(job)), None)
+    def _run_due_job(self, job, grace, tz):
+        live = self.schedule_live(job)
+        # File and history requests may take seconds. Cancellation remains
+        # possible until this final check, then the start owns the job.
+        with self.schedule_lock:
+            jobs = storage.load_schedule()
+            now = self.clock()
+            if schedule.find(jobs, job["id"]) != job or not schedule.is_due(job, now):
                 return
-            reasons = ["запуск не прошёл: %s" % info]
+            with self.lock:
+                live["online"] = self.online and self.status_time is not None and (
+                    0 <= now - self.status_time <= 30)
+                live["code"] = ((self.status or {}).get("PrintInfo") or {}).get("Status")
+            reasons = schedule.decide(job, now, live, grace)
+            if not reasons:
+                ok, info = self.perform(backend.START, job["path"])
+                if ok:
+                    storage.save_schedule(schedule.without(jobs, job["id"]))
+                else:
+                    reasons = ["запуск не прошёл: %s" % info]
+        if not reasons:
+            log.info("schedule: started %s", job["path"])
+            self._schedule_notice(self.render(ui.schedule_started_text(job)), None)
+            return
         text = ui.schedule_ask_text(job, reasons, schedule.format_when(job["at"], now, tz))
         # Marked only once the owner has really been told. While Telegram is
         # unreachable the job is simply looked at again on the next pass.
@@ -341,6 +368,78 @@ class Bot(object):
         except Exception as e:
             log.warning("schedule notice did not go out: %r", e)
             return False
+
+    def _cached_photo(self, key, render):
+        # Serialize drawing independently of polling and printer commands.
+        with self.picture_lock:
+            if key not in self.picture_cache:
+                self.picture_cache[key] = (render(), None)
+                if len(self.picture_cache) > 8:
+                    del self.picture_cache[next(iter(self.picture_cache))]
+            png, file_id = self.picture_cache[key]
+            return file_id or png, key
+
+    def invalidate_photo_cache(self, cache_key):
+        """Keep the rendered PNG for one upload if Telegram drops its file id."""
+        with self.picture_lock:
+            if cache_key not in self.picture_cache:
+                return None
+            png, _ = self.picture_cache[cache_key]
+            self.picture_cache[cache_key] = (png, None)
+            return png
+
+    def cached_mesh_photo(self, result):
+        points = tuple(tuple(row) for row in result["points"])
+        key = ("mesh", str(result.get("profile") or ""), points)
+        return self._cached_photo(key, lambda: heightmap.render(points))
+
+    def cached_objects_photo(self, state):
+        names = tuple(state.get("Objects") or ())
+        excluded = tuple(sorted(state.get("ExcludedObjects") or ()))
+        shapes = state.get("Shapes") or {}
+        # The same filename can be sliced again with a different layout.
+        key = ("objects", state.get("Filename"), names, excluded,
+               json.dumps(shapes, sort_keys=True))
+        return self._cached_photo(key, lambda: objectmap.render(names, shapes, excluded, ""))
+
+    def remember_photo_file_id(self, cache_key, resp):
+        message = (resp or {}).get("result") or resp or {}
+        sizes = [item for item in message.get("photo") or [] if item.get("file_id")]
+        if not sizes:
+            return
+        largest = max(reversed(sizes), key=lambda item: (
+            item.get("width", 0) * item.get("height", 0), item.get("file_size", 0)))
+        with self.picture_lock:
+            if cache_key in self.picture_cache:
+                self.picture_cache[cache_key] = (self.picture_cache[cache_key][0], largest["file_id"])
+
+    def _maybe_prerender_objects(self, status):
+        info = status.get("PrintInfo") or {}
+        parts = status.get("ExcludeObject") or {}
+        names = tuple(parts.get("Objects") or ())
+        if (len(names) < 2 or self.backend_name != backend.MOONRAKER
+                or not self.action_allowed(backend.EXCLUDE_OBJECT)
+                or info.get("Status") not in ps.STATUS_PAUSED | {ps.STATUS_PRINTING}):
+            self.prerender_key = None
+            return
+        key = (info.get("Filename"), names, tuple(sorted(parts.get("ExcludedObjects") or ())))
+        with self.lock:
+            if self.prerender_busy or key == self.prerender_key:
+                return
+            self.prerender_busy = True
+            self.prerender_key = key
+        threading.Thread(target=self._prerender_objects, daemon=True).start()
+
+    def _prerender_objects(self):
+        try:
+            ok, state = self.exclude_objects()
+            if ok and state.get("PrintState") in ("printing", "paused"):
+                self.cached_objects_photo(state)
+        except Exception as e:
+            log.debug("objects map not made ahead: %r", e)
+        finally:
+            with self.lock:
+                self.prerender_busy = False
 
     # ------------------------------------------------------------- camera
 
@@ -375,15 +474,29 @@ class Bot(object):
         """
         every = 20 if (progress or 0) >= 95 else 90
         with self.lock:
-            when = self.print_frame_time
-        if self.clock() - when < every:
-            return
-        shot = self.grab()
-        if shot:
-            with self.lock:
-                self.print_frame, self.print_frame_time = shot, self.clock()
+            now = self.clock()
+            if (not self.cfg.get("send_photo") or self.frame_busy
+                    or (self.print_frame and now - self.print_frame_time < every)
+                    or (self.frame_failed_at is not None and now - self.frame_failed_at < 60)):
+                return
+            self.frame_busy = True
+            generation = self.frame_generation
+        threading.Thread(target=self._capture_frame, args=(generation,), daemon=True).start()
 
-    # -------------------------------------------------- the single message
+    def _capture_frame(self, generation):
+        shot = None
+        try:
+            shot = self.grab()
+        except Exception as e:
+            log.debug("print frame not taken: %r", e)
+        finally:
+            with self.lock:
+                self.frame_busy = False
+                self.frame_failed_at = None if shot else self.clock()
+                if shot and generation == self.frame_generation:
+                    self.print_frame, self.print_frame_time = shot, self.clock()
+
+    # ------------------------------------------------------- main message
 
     def refresh_main(self, force_new=False, text=None, photo=None, keyboard=None):
         """Keep exactly one status message in the chat.
@@ -438,7 +551,7 @@ class Bot(object):
         a stale panel. A message deleted by hand simply refuses both edits."""
         for extra in (dict(), dict(is_photo=True)):
             answer = self.api.edit_message(self.owner, mid, self.RETIRED_TEXT, **extra)
-            if answer.get("ok") or "not modified" in str(answer.get("description")):
+            if "no text in the message" not in str(answer.get("description")):
                 return
 
     def _edit_in_place(self, mid, body, kb, photo):
@@ -453,9 +566,10 @@ class Bot(object):
         attempts += [dict(), dict(is_photo=True)]
         for extra in attempts:
             answer = self.api.edit_message(self.owner, mid, body, keyboard=kb, **extra)
-            if answer.get("ok") or "not modified" in str(answer.get("description")):
+            description = str(answer.get("description"))
+            if answer.get("ok") or "not modified" in description:
                 return True
-            if "not found" in str(answer.get("description")):
+            if "not found" in description or (not extra and "no text in the message" not in description):
                 return False
         return False
 
@@ -474,17 +588,14 @@ class Bot(object):
             tracked_mid = storage.message_id()
 
             if tracked_mid and tracked_mid != clicked_mid:
-                answer = self.api.edit_message(
-                    self.owner, tracked_mid, text, keyboard=keyboard,
-                    photo=photo, is_photo=is_photo)
-                if answer.get("ok"):
+                if self._edit_in_place(tracked_mid, text, keyboard, photo):
                     self.api.delete_message(self.owner, clicked_mid)
                     return tracked_mid
 
             answer = self.api.edit_message(
                 self.owner, clicked_mid, text, keyboard=keyboard,
                 photo=photo, is_photo=is_photo)
-            if not answer.get("ok"):
+            if not answer.get("ok") and "not modified" not in str(answer.get("description")):
                 for stale_mid in {tracked_mid, clicked_mid}:
                     if stale_mid:
                         self.api.delete_message(self.owner, stale_mid)
@@ -518,7 +629,7 @@ class Bot(object):
         while self.clock() < deadline:
             with self.lock:
                 if rid in self.pending:
-                    result = self.pending.pop(rid)
+                    _, result = self.pending.pop(rid)
                     return (result.get("Ack") == 0), ("Ack=%s" % result.get("Ack"))
             time.sleep(0.1)
         return False, "принтер не ответил"
@@ -710,10 +821,11 @@ class Bot(object):
                "\n⚠️ Свет погасить не вышло (%s)." % info
 
     def is_night(self, hour=None):
-        """Night by local time; the window may cross midnight."""
+        """Night by schedule time; the window may cross midnight."""
         a = int(self.cfg.get("night_from", 22)) % 24
         b = int(self.cfg.get("night_to", 8)) % 24
-        h = hour if hour is not None else time.localtime().tm_hour
+        h = hour if hour is not None else datetime.datetime.fromtimestamp(
+            self.clock(), self.schedule_tz()).hour
         return (h >= a or h < b) if a > b else (a <= h < b)
 
     # ---------------------------------------------------- support reminder
@@ -881,6 +993,7 @@ class Bot(object):
 
     def _take_print_frame(self):
         with self.lock:
+            self.frame_generation += 1
             shot, self.print_frame, self.print_frame_time = self.print_frame, None, 0.0
         return shot
 
@@ -915,17 +1028,49 @@ class Bot(object):
         with self.lock:
             since, reported = self.offline_since, self.loss_reported
         grace = int(self.cfg.get("offline_grace_sec", 60))
-        if since and not reported and self.clock() - since > grace:
+        if since is not None and not reported and self.clock() - since > grace:
             with self.lock:
                 self.loss_reported = True
             self.show_connection_lost(int(self.clock() - since))
 
+    def _record_disconnect(self, error):
+        now = self.clock()
+        with self.lock:
+            self.online = False
+            self.status_time = None
+            self.ws = None
+            if self.offline_since is None:
+                self.offline_since = self.offline_log_time = now
+                self.offline_skipped = 0
+                log.info("printer: %s unavailable - %s", self.backend_name, error)
+            else:
+                self.offline_skipped += 1
+                if now - self.offline_log_time >= 900:
+                    log.info("printer: still offline, %d failed attempts", self.offline_skipped)
+                    self.offline_log_time = now
+                    self.offline_skipped = 0
+            return now - self.offline_since
+
+    @staticmethod
+    def _process_safely(action, *args):
+        try:
+            action(*args)
+        except Exception as e:
+            log.warning("printer: status processing failed: %r", e)
+
     def _moonraker_printer_loop(self):
         interval = max(1, float(self.cfg.get("moonraker_poll_sec", 2)))
         while not self.stopping.is_set():
-            self._maybe_report_connection_loss()
+            delay = interval
             try:
                 status = self.moonraker.status()
+            except moonraker.MoonrakerError as e:
+                if self._record_disconnect(e) >= 30:
+                    delay = max(interval, 10)
+                self._process_safely(self._maybe_report_connection_loss)
+            except Exception as e:
+                log.warning("printer: unexpected status error: %r", e)
+            else:
                 with self.lock:
                     was_online = self.online
                     self.online = True
@@ -933,22 +1078,16 @@ class Bot(object):
                     had_reported, self.loss_reported = self.loss_reported, False
                 if not was_online:
                     log.info("printer: Moonraker connected")
+                self._process_safely(self._handle_status, status)
                 if had_reported:
-                    self.show_connection_restored()
-                self._handle_status(status)
-                self._watch_macro()
-                self._watch_prompt()
-            except Exception as e:
-                log.info("printer: Moonraker unavailable - %s", e)
-                with self.lock:
-                    self.online = False
-                    if self.offline_since is None:
-                        self.offline_since = self.clock()
-            self.stopping.wait(interval)
+                    self._process_safely(self.show_connection_restored)
+                self._process_safely(self._watch_macro)
+                self._process_safely(self._watch_prompt)
+            self.stopping.wait(delay)
 
     def _sdcp_printer_loop(self):
         while not self.stopping.is_set():
-            self._maybe_report_connection_loss()
+            self._process_safely(self._maybe_report_connection_loss)
             ws = None
             try:
                 ws = sdcp.WS(self.host)
@@ -962,18 +1101,13 @@ class Bot(object):
                 for raw in ws.messages():
                     self._handle_printer_message(raw, ws)
             except Exception as e:
-                log.info("printer: dropped - %r", e)
-                with self.lock:
-                    self.online, self.ws = False, None
-                    if self.offline_since is None:
-                        self.offline_since = self.clock()
+                self._record_disconnect(e)
             finally:
                 if ws:
                     ws.close()
             self.stopping.wait(10)
 
     def _handle_printer_message(self, raw, ws):
-        import json
         try:
             payload = json.loads(raw)
         except ValueError:
@@ -983,7 +1117,18 @@ class Bot(object):
             data = payload.get("Data", {})
             inner = data.get("Data", {})
             with self.lock:
-                self.pending[data.get("RequestID")] = inner
+                now = self.clock()
+                while self.pending:
+                    oldest = next(iter(self.pending))
+                    if now - self.pending[oldest][0] <= 30:
+                        break
+                    self.pending.pop(oldest)
+                rid = data.get("RequestID")
+                if rid:
+                    self.pending.pop(rid, None)
+                    self.pending[rid] = now, inner
+                    if len(self.pending) > 128:
+                        self.pending.pop(next(iter(self.pending)))
                 if (data.get("Cmd") == sdcp.CMD_FILE_LIST
                         and isinstance(inner.get("FileList"), list)):
                     self.files = [f.get("name") for f in inner["FileList"]
@@ -994,16 +1139,21 @@ class Bot(object):
         if not isinstance(status, dict):
             return
         ws.mainboard = payload.get("MainboardID", "") or ws.mainboard
-        self._handle_status(status)
+        self._process_safely(self._handle_status, status)
 
     def _handle_status(self, status):
         print_info = status.get("PrintInfo") or {}
         code = print_info.get("Status")
         if code is None:
+            with self.lock:
+                self.status_time = None
             return
-        storage.remember_code(code)
         with self.lock:
             self.status = status
+            self.status_time = self.clock()
+        storage.remember_code(code)
+
+        self._process_safely(self._maybe_prerender_objects, status)
 
         if code == ps.STATUS_PRINTING and print_info.get("Filename"):
             try:

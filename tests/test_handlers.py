@@ -599,15 +599,16 @@ def test_idle_shows_neither_pause_nor_stop():
 
 
 def test_maintenance_button_appears_only_when_due():
-    without = ui.kb_main(status(0), maintenance=(False, False))
-    with_it = ui.kb_main(status(0), maintenance=(True, True))
-    assert not any("🧰" in b["text"] for row in without for b in row)
-    assert any("🧰" in b["text"] for row in with_it for b in row)
+    without = ui.kb_tools(status(0), maintenance=(False, False))
+    with_it = ui.kb_tools(status(0), maintenance=(True, True))
+    assert not any(b["callback_data"] == "maint:done" for row in without for b in row)
+    assert any(b["callback_data"] == "maint:done" for row in with_it for b in row)
 
 
 def test_every_callback_button_has_data_and_every_link_has_a_url():
     """A button with neither is a button that does nothing when pressed."""
     keyboards = [ui.kb_main(status(13, "demo.gcode", progress=50)),
+                 ui.kb_tools(status(13, "demo.gcode", progress=50)),
                  ui.kb_speed(100), ui.kb_temp(),
                  ui.kb_fans({"ModelFan": 50, "BoxFan": 0, "AuxiliaryFan": 0}),
                  ui.kb_confirm("stop", "остановить"),

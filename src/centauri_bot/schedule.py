@@ -71,6 +71,13 @@ def tzinfo_from(text):
     return datetime.timezone(datetime.timedelta(minutes=minutes))
 
 
+def local_now(tz=None, now=None):
+    """Return configured or system local time, optionally at an epoch second."""
+    if now is None:
+        return datetime.datetime.now(tz)
+    return local(now, tz)
+
+
 def local(ts, tzinfo=None):
     return (datetime.datetime.fromtimestamp(ts, tzinfo) if tzinfo
             else datetime.datetime.fromtimestamp(ts))

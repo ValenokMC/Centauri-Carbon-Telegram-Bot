@@ -28,23 +28,22 @@ STATUS_KLIPPY_ERROR = 77
 # Confirmed by observation. Unknown codes are appended to status-codes.txt in
 # the data directory so a new one can be named later.
 STATUS_META = {
-    0: ("idle", "\U0001F4A4"),
-    1: ("homing", "\U0001F527"),
-    5: ("pausing", "⏸"),
-    6: ("paused", "⏸"),
-    7: ("stopping", "⏹"),
-    8: ("stopped", "⏹"),
-    9: ("ready", "✅"),
-    12: ("resuming", "▶️"),
-    13: ("printing", "\U0001F5A8"),
-    16: ("heating", "\U0001F525"),
-    18: ("preparing", "\U0001F527"),
-    21: ("calibrating", "\U0001F527"),
-    STATUS_KLIPPY_ERROR: ("аварийная остановка", "🛑"),
+    0: ("Ожидание", "\U0001F4A4"),
+    1: ("Возврат в исходное положение", "\U0001F527"),
+    5: ("Переход на паузу", "⏸"),
+    6: ("Пауза", "⏸"),
+    7: ("Остановка", "⏹"),
+    8: ("Остановлено", "⏹"),
+    9: ("Готово", "✅"),
+    12: ("Возобновление", "▶️"),
+    13: ("Печатает", "\U0001F5A8"),
+    16: ("Нагрев", "\U0001F525"),
+    18: ("Подготовка", "\U0001F527"),
+    21: ("Калибровка", "\U0001F527"),
+    STATUS_KLIPPY_ERROR: ("Аварийная остановка", "🛑"),
 }
 
-# A print that reached this far is a finish, not a cancellation. The printer
-# reports the same code for both, so the percentage is the only way to tell.
+# SDCP shares terminal codes for completion and cancellation.
 DONE_THRESHOLD = 98
 
 
@@ -80,7 +79,7 @@ class Event(object):
 def state_meta(code):
     """Name and icon. The icon carries meaning, it is not decoration:
     it tells you what is happening before you read the words."""
-    return STATUS_META.get(code, ("state %s" % code, "❓"))
+    return STATUS_META.get(code, ("Состояние %s" % code, "❓"))
 
 
 class PrinterLifecycle(object):
@@ -141,14 +140,12 @@ class PrinterLifecycle(object):
 
         elif code != self.prev_code:
             if code in STATUS_DONE:
-                if not last and self.announced_task is None:
-                    pass                # no print was running; nothing to report
-                elif reached >= DONE_THRESHOLD:
-                    events.append(Event(FINISHED, code, last, reached))
-                else:
-                    # No guessing about the cause: a person stopping it and a
-                    # failed print give the printer the same code.
-                    events.append(Event(CANCELLED, code, last, reached))
+                if last or self.announced_task is not None:
+                    state = (status.get("Moonraker") or {}).get("PrintState")
+                    finished = (state == "complete" if state is not None
+                                else reached >= DONE_THRESHOLD)
+                    events.append(Event(FINISHED if finished else CANCELLED,
+                                        code, last, reached))
                 self.last_print = None
                 self.announced_task = None
                 self.stalled = False

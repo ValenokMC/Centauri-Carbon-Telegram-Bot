@@ -145,7 +145,7 @@ mapping exists.
 | | Status |
 |---|---|
 | Elegoo Centauri Carbon (1st gen), firmware **V1.4.49** | ✅ Tested |
-| Elegoo Centauri Carbon (1st gen), **OpenCentauri/COSMOS** | 🧪 Moonraker backend covered by automated tests; hardware validation pending |
+| Elegoo Centauri Carbon (1st gen), **OpenCentauri/COSMOS** | ✅ Tested on real hardware; Moonraker backend covered by automated tests |
 | Other Centauri Carbon firmware | ⚠️ Likely fine, not tested |
 | **Elegoo Centauri Carbon 2** | ❌ **Not supported** — different protocol |
 | Any other printer | ❌ Not supported, not tested |
