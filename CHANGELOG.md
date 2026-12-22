@@ -7,17 +7,13 @@ this project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.3.0] — 2026-12-22
+
 ### Removed
 
 - The live print card from 1.2.0 (Bot API 10.4 widget, `status_widget`) is
   reverted: the bot is back to the ordinary status message of 1.1.x. What was
   tried and why it was rolled back: [docs/live-card-experiment.md](docs/live-card-experiment.md).
-
-### Changed
-
-- The "Support the author" button now opens CloudTips instead of Tribute: a
-  lower fee, and it takes SBP and any Russian bank card. Tribute stays in the
-  README and the GitHub Sponsor button for paying with a foreign card.
 
 ### Added
 
@@ -62,8 +58,9 @@ this project uses [Semantic Versioning](https://semver.org/).
   keep the previous estimate. The finish time is hidden while paused.
 - The object-removal screen on COSMOS shows a picture of the bed with every
   model outlined and numbered; the buttons carry the same numbers, so two
-  copies of one model can be told apart. The model being printed is outlined in
-  blue, removed ones are hatched red. Drawn without third-party libraries.
+  copies of one model can be told apart. Removed models are hatched red, and
+  the model being printed is marked in the list. Drawn without third-party
+  libraries.
 
 ### Fixed
 
@@ -90,6 +87,9 @@ this project uses [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- The "Support the author" button now opens CloudTips instead of Tribute: a
+  lower fee, and it takes SBP and any Russian bank card. Tribute stays in the
+  README and the GitHub Sponsor button for paying with a foreign card.
 - With full controls, printing uses four rows for refresh/details, pause/stop,
   light/speed and heating/Tools. A separate object-removal row appears when
   permitted with multiple active objects. Restricted controls can reduce the
