@@ -120,13 +120,15 @@ def _show_cached_photo(bot, chat, mid, is_photo, force_new, text, keyboard,
                                             photo=image, is_photo=is_photo)
             return bot.api.send_message(chat, text, keyboard=keyboard, photo=image)
 
-        resp = deliver(photo)
+        image = photo
         reused = isinstance(photo, str)
-        if reused and not resp.get("ok") and "not modified" not in str(resp.get("description")):
+        resp = deliver(image)
+        if (reused and not resp.get("ok")
+                and "not modified" not in str(resp.get("description"))):
             png = bot.invalidate_photo_cache(cache_key)
-            if not png:
-                return None
-            resp = deliver(png)
+            if png:
+                image = png
+                resp = deliver(image)
         if target_mid:
             if resp.get("ok") or "not modified" in str(resp.get("description")):
                 storage.set_message_id(target_mid)
@@ -136,9 +138,10 @@ def _show_cached_photo(bot, chat, mid, is_photo, force_new, text, keyboard,
                         bot.api.delete_message(chat, stale_mid)
                 return target_mid
 
-            if reused:
+            desc = str(resp.get("description") or "").lower()
+            if reused and "not found" not in desc and "can't be edited" not in desc:
                 return None
-            resp = bot.api.send_message(chat, text, keyboard=keyboard, photo=photo)
+            resp = bot.api.send_message(chat, text, keyboard=keyboard, photo=image)
         if not resp.get("ok"):
             return None
         new_mid = resp["result"]["message_id"]
