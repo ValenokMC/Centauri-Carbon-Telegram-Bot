@@ -193,3 +193,22 @@ def test_maintenance_status_thresholds():
     assert ps.maintenance_status(151, 0, 150, 60)[2] is True     # due
     assert ps.maintenance_status(0, 61, 150, 60)[2] is True      # due by days
     assert ps.maintenance_status(999, 999, 0, 0)[0] is False     # disabled
+
+
+def test_explicit_print_outcome_overrides_progress():
+    for state, code, progress, expected in [
+        ("cancelled", 8, 98, ps.CANCELLED),
+        ("cancelled", 8, 99, ps.CANCELLED),
+        ("complete", 9, 30, ps.FINISHED),
+    ]:
+        lifecycle = ps.PrinterLifecycle()
+        lifecycle.observe({"PrintInfo": {"Status": 13, "Filename": "cube.gcode",
+                                         "Progress": progress}})
+        events = lifecycle.observe({"PrintInfo": {"Status": code},
+                                    "Moonraker": {"PrintState": state}})
+        assert kinds(events) == [expected]
+
+
+def test_russian_status_labels():
+    assert [ps.state_meta(code)[0] for code in (0, 6, 8, 9, 13, 99)] == [
+        "Ожидание", "Пауза", "Остановлено", "Готово", "Печатает", "Состояние 99"]

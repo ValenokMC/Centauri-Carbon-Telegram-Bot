@@ -11,6 +11,7 @@ import logging
 import re
 import secrets
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -213,10 +214,15 @@ def normalize_status(objects, estimated_time=0):
     filename = str(stats.get("filename") or card.get("file_path") or "")
     position = move.get("gcode_position") or [0, 0, 0, 0]
 
+    layer = int(_number(info.get("current_layer")))
+    heating = (_number(bed.get("target")) - _number(bed.get("temperature")) > 3
+               or _number(extruder.get("target")) - _number(extruder.get("temperature")) > 5)
     print_info = {
+        "Preparing": (print_state == "printing" and layer == 0
+                      and (elapsed < 15 or (progress == 0 and heating))),
         "Status": code,
         "Progress": progress,
-        "CurrentLayer": int(_number(info.get("current_layer"))),
+        "CurrentLayer": layer,
         "TotalLayer": int(_number(info.get("total_layer"))),
         "CurrentTicks": elapsed,
         "TotalTicks": max(elapsed, total),
@@ -254,6 +260,24 @@ def normalize_status(objects, estimated_time=0):
     }
 
 
+def _origin(url):
+    parts = urllib.parse.urlsplit(url)
+    port = parts.port
+    if port is None:
+        port = {"https": 443, "http": 80}.get(parts.scheme)
+    return parts.scheme, parts.hostname, port
+
+
+class _ProfileJob:
+    """Keep background results tied to one print, even for reused filenames."""
+
+    def __init__(self, filename):
+        self.filename = filename
+        self.estimator = None
+        self.attempts = 0
+        self.retry_at = 0
+
+
 class Client(object):
     """The small Moonraker API surface required by this bot."""
 
@@ -269,11 +293,11 @@ class Client(object):
         self.opener = opener or urllib.request.urlopen
         self.camera_url = str(camera_url or "").strip()
         self.allow_external_camera = bool(allow_external_camera)
-        self._eta_cache = ("", 0)
+        self._eta_cache = ("", 0, 0)
         # Reading the whole G-code of every job is off unless the bot asks:
         # the setup wizard and one-shot commands only want a status.
         self.estimate_remaining = bool(estimate_remaining)
-        self._eta_job = ("", None)    # (filename, eta.Estimator or None)
+        self._eta_job = None
 
     def _url(self, path):
         return urllib.parse.urljoin(self.base_url + "/", path.lstrip("/"))
@@ -281,6 +305,12 @@ class Client(object):
     def _headers(self):
         headers = {"Accept": "application/json", "User-Agent": "centauri-bot"}
         if self.api_key:
+            headers["X-Api-Key"] = self.api_key
+        return headers
+
+    def _camera_headers(self, url):
+        headers = {"Accept": "image/jpeg", "User-Agent": "centauri-bot"}
+        if self.api_key and _origin(url) == _origin(self.base_url):
             headers["X-Api-Key"] = self.api_key
         return headers
 
@@ -337,16 +367,18 @@ class Client(object):
         filename = str(filename or "")
         if not filename:
             return 0
-        if self._eta_cache[0] == filename:
-            return self._eta_cache[1]
-        seconds = 0
+        cached, seconds, expires = self._eta_cache
+        if cached == filename and time.monotonic() < expires:
+            return seconds
+        expires = float("inf")
         try:
             meta = self._json("/server/files/metadata?" + urllib.parse.urlencode(
                 {"filename": filename})) or {}
             seconds = max(0, int(_number(meta.get("estimated_time"))))
         except MoonrakerError:
             seconds = 0
-        self._eta_cache = (filename, seconds)
+            expires = time.monotonic() + 30
+        self._eta_cache = (filename, seconds, expires)
         return seconds
 
     def status(self):
@@ -356,8 +388,11 @@ class Client(object):
         if not objects:
             raise MoonrakerError("пустой статус Klipper")
         stats = objects.get("print_stats") or {}
-        status = normalize_status(
-            objects, self.estimated_time(stats.get("filename")))
+        filename = stats.get("filename") or (objects.get("virtual_sdcard") or {}).get("file_path")
+        if not filename or str(stats.get("state")).lower() not in ("printing", "paused"):
+            self._eta_cache = ("", 0, 0)
+            filename = ""
+        status = normalize_status(objects, self.estimated_time(filename))
         if self.estimate_remaining:
             self._refine_remaining(objects, status)
         return status
@@ -374,35 +409,41 @@ class Client(object):
         filename = info.get("Filename") or ""
         if info.get("Status") not in (13, 6) or not filename:
             # Forget the job: a new upload under the same name is a new file.
-            self._eta_job = ("", None)
+            self._eta_job = None
             return
-        job, estimator = self._eta_job
-        if job != filename:
-            self._eta_job = (filename, None)
-            threading.Thread(target=self._load_profile, args=(filename,),
-                             daemon=True).start()
-            return
+        job = self._eta_job
+        if job is None or job.filename != filename:
+            job = self._eta_job = _ProfileJob(filename)
+        estimator = job.estimator
         if estimator is None:
+            if job.attempts < 3 and time.monotonic() >= job.retry_at:
+                job.attempts += 1
+                job.retry_at = float("inf")
+                threading.Thread(target=self._load_profile, args=(job,),
+                                 daemon=True).start()
             return
         card = objects.get("virtual_sdcard") or {}
         raw = (objects.get("exclude_object") or {}).get("excluded_objects") or []
         left = estimator.update(
             info["CurrentTicks"], int(_number(card.get("file_position"))),
-            info.get("PrintSpeedPct") or 100, [eta.object_key(n) for n in raw])
+            info.get("PrintSpeedPct") or 100, [eta.object_key(n) for n in raw],
+            paused=info["Status"] == 6)
         info["TotalTicks"] = info["CurrentTicks"] + left
         info["RemainingMeasured"] = True
 
-    def _load_profile(self, filename):
+    def _load_profile(self, job):
         try:
-            profile = eta.parse(self._gcode_lines(filename))
+            profile = eta.parse(self._gcode_lines(job.filename))
         except (MoonrakerError, OSError, ValueError) as e:
+            if isinstance(e, (MoonrakerError, OSError)):
+                job.retry_at = time.monotonic() + 60
             log.info("remaining time stays the slicer's: %s", e)
             return
         if profile is None:
             log.info("remaining time stays the slicer's: no M73 marks in the file")
             return
-        if self._eta_job[0] == filename:
-            self._eta_job = (filename, eta.Estimator(profile))
+        if self._eta_job is job:
+            job.estimator = eta.Estimator(profile)
             log.info("remaining time: file profile ready, %d pieces, %.0f min",
                      len(profile.pieces), profile.total / 60)
 
@@ -790,7 +831,12 @@ class Client(object):
         camera_host = urllib.parse.urlsplit(url).hostname
         if not self.allow_external_camera and camera_host != base_host:
             raise MoonrakerError("внешний адрес камеры запрещён настройками")
-        request = urllib.request.Request(url, headers=self._headers(), method="GET")
+        headers = self._camera_headers(url)
+        # urllib otherwise forwards custom headers on cross-origin redirects.
+        key = headers.pop("X-Api-Key", None)
+        request = urllib.request.Request(url, headers=headers, method="GET")
+        if key:
+            request.add_unredirected_header("X-Api-Key", key)
         raw = self._open(request, max_bytes)
         a, b = raw.find(b"\xff\xd8"), raw.rfind(b"\xff\xd9")
         if a < 0 or b <= a:

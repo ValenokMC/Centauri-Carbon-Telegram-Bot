@@ -87,3 +87,20 @@ def test_pace_follows_the_real_printer_and_a_speed_change():
     now = at(30 * 60)
     left = estimator.update(actual + 1, now, speed=200)
     assert left == pytest.approx(profile.remaining(now) * 0.6, rel=0.05)
+
+
+def test_pause_and_duplicate_polls_preserve_pace_window():
+    estimator = eta.Estimator(eta.Profile([(0, 100, 1000, "")]))
+    assert estimator.update(0, 0, paused=True) == 1000
+    estimator.update(0, 0)
+    estimator.update(600, 30)
+    for i in range(eta.MAX_SAMPLES + 1):
+        estimator.update(600, 30)
+        estimator.update(601 + i, 30, paused=True)
+    assert list(estimator.samples) == [(0, 0), (600, 30)]
+    assert estimator.update(600, 30) == 1400
+
+
+def test_whole_job_pace_ignores_excluded_work():
+    profile = eta.Profile([(0, 10, 600, "A"), (10, 30, 600, "B")])
+    assert eta.Estimator(profile).update(600, 20, excluded=["A"]) == 600
