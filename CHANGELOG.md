@@ -53,7 +53,7 @@ this project uses [Semantic Versioning](https://semver.org/).
   `M73` marks and the `EXCLUDE_OBJECT` markers give the slicer time still ahead
   and which model it belongs to. Removing a model takes its share off at once; a
   speed change rescales the estimate immediately, and the pace the printer
-  actually keeps (measured over the last 15 minutes) takes over within minutes.
+  actually keeps since the last speed or object change gradually takes over.
   The file is read once per job, streamed and never stored; files without `M73`
   keep the previous estimate. The finish time is hidden while paused.
 - The object-removal screen on COSMOS shows a picture of the bed with every
@@ -64,6 +64,7 @@ this project uses [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Ignore percentage-only M73 ticks and smooth ETA across speed changes and object exclusions.
 - The automatic night light-off and scheduled starts use the configured local
   timezone instead of silently applying UTC to the owner's wall-clock time.
 - COSMOS time estimates recover after temporary metadata or G-code read

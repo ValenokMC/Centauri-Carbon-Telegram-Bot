@@ -81,26 +81,64 @@ def test_pace_follows_the_real_printer_and_a_speed_change():
     for step in range(1, 31):
         actual = step * 60 * 1.2
         left = estimator.update(actual, at(step * 60))
-    assert left == pytest.approx(profile.remaining(at(30 * 60)) * 1.2, rel=0.05)
+    pace = (actual + 900) / (30 * 60 + 900)
+    assert left == pytest.approx(profile.remaining(at(30 * 60)) * pace, abs=1)
 
     # Speed doubled: the estimate halves immediately, before any new samples.
     now = at(30 * 60)
     left = estimator.update(actual + 1, now, speed=200)
-    assert left == pytest.approx(profile.remaining(now) * 0.6, rel=0.05)
+    assert left == pytest.approx(profile.remaining(now) * pace / 2, abs=1)
+
+    estimator.update(actual + 1 + 420, at(40 * 60), speed=200)
+    assert estimator.pace == pytest.approx((420 + 300 * pace / 2) / 900, abs=0.001)
 
 
-def test_pause_and_duplicate_polls_preserve_pace_window():
+def test_pause_and_duplicate_polls_preserve_pace():
     estimator = eta.Estimator(eta.Profile([(0, 100, 1000, "")]))
     assert estimator.update(0, 0, paused=True) == 1000
     estimator.update(0, 0)
-    estimator.update(600, 30)
-    for i in range(eta.MAX_SAMPLES + 1):
-        estimator.update(600, 30)
-        estimator.update(601 + i, 30, paused=True)
-    assert list(estimator.samples) == [(0, 0), (600, 30)]
-    assert estimator.update(600, 30) == 1400
+    assert estimator.update(600, 30) == 875
+    for i in range(500):
+        assert estimator.update(600, 30) == 875
+        assert estimator.update(601 + i, 30, paused=True) == 875
+    assert estimator.update(700, 40) == int(600 * 1600 / 1300)
 
 
-def test_whole_job_pace_ignores_excluded_work():
+def test_late_connection_with_exclusions_ignores_unknown_history():
     profile = eta.Profile([(0, 10, 600, "A"), (10, 30, 600, "B")])
-    assert eta.Estimator(profile).update(600, 20, excluded=["A"]) == 600
+    assert eta.Estimator(profile).update(600, 20, excluded=["A"]) == 300
+
+
+def test_interleaved_percentage_ticks_keep_the_whole_minute():
+    lines = [b"M73 P29 R2\n", b"G1 X1\n" * 11900, b"M73 P30 R2\n",
+             b"G1 X2\n" * 32, b"M73 P30 R1\n", b"G1 X3\n" * 5000,
+             b"M73 P99 R2\n", b"M73 P99 R0\n", b"G1 X4\n", b"M73 P100 R0\n"]
+    profile = eta.parse(lines)
+    tick, zero = position(lines, 4), position(lines, 7)
+    assert profile.pieces == [(0, tick, 60, ""), (tick, zero, 60, ""),
+                              (zero, position(lines, len(lines)), 0, "")]
+    assert 60 < profile.remaining(position(lines, 2)) < 61
+
+
+def test_early_noise_has_no_four_minute_threshold_jump():
+    estimator = eta.Estimator(eta.Profile([(0, 18000, 18000, "")]))
+    estimator.update(0, 0)
+    finishes = []
+    for elapsed in range(230, 601):
+        done = elapsed - round(12 * (600 - elapsed) / 370)
+        finishes.append(elapsed + estimator.update(elapsed, done))
+        assert estimator.pace == pytest.approx((elapsed + 900) / (done + 900))
+    assert max(abs(b - a) for a, b in zip(finishes, finishes[1:])) < 20
+    assert finishes[-1] == 18000
+
+
+def test_mid_print_exclusion_preserves_measured_pace():
+    profile = eta.Profile([(0, 10, 1800, "A"), (10, 20, 1800, "B"),
+                           (20, 30, 1800, "A"), (30, 40, 1800, "B")])
+    estimator = eta.Estimator(profile)
+    before = estimator.update(4050, 20)
+    assert estimator.pace == pytest.approx(1.1)
+    assert estimator.update(4050, 20, excluded=[" b "]) == before // 2
+    assert estimator.pace == pytest.approx(1.1)
+    estimator.update(4950, 25, excluded=["B"])
+    assert estimator.pace == pytest.approx(1.05)

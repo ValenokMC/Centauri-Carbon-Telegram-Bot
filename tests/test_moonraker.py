@@ -359,9 +359,15 @@ def test_remaining_time_comes_from_the_file_profile_once_it_is_loaded(monkeypatc
     status = moonraker.normalize_status(objects)
     client._refine_remaining(objects, status)
     # Half the slicer's 100 minutes is ahead; 60 real minutes bought 50 slicer
-    # minutes, and the pace is taken from the whole job until a window forms.
+    # minutes, weighted with 15 minutes at nominal pace.
     assert status["PrintInfo"]["RemainingMeasured"] is True
-    assert status["PrintInfo"]["TotalTicks"] == 3600 + 3600
+    left = int(3000 * (3600 + 900) / (3000 + 900))
+    assert status["PrintInfo"]["TotalTicks"] == 3600 + left
+
+    objects["gcode_move"] = {"speed_factor": 2.0}
+    status = moonraker.normalize_status(objects)
+    client._refine_remaining(objects, status)
+    assert status["PrintInfo"]["TotalTicks"] == 3600 + left // 2
 
     idle = moonraker.normalize_status({"print_stats": {"state": "standby"}})
     client._refine_remaining({}, idle)

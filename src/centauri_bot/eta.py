@@ -13,19 +13,17 @@ needed to do better:
 Together they give, for any byte position in the file, how many slicer
 seconds are still ahead and whose they are. An excluded model's share is
 dropped at once. What is left is scaled by the pace this printer actually
-keeps against the slicer, measured over the last minutes, so a speed change
-shows up within a few minutes (and is guessed from the ratio immediately).
+keeps against the slicer, measured since the last speed or object change.
+Speed changes rescale the estimate immediately.
 """
-import collections
 import re
 
 M73_RE = re.compile(rb"^M73\b[^;]*?\bR(\d+(?:\.\d+)?)", re.I)
 OBJECT_RE = re.compile(rb"^EXCLUDE_OBJECT_(START|END)\b(?:[^;]*?\bNAME=(\S+))?", re.I)
 
-PACE_WINDOW_SEC = 15 * 60     # recent actual time the pace is measured over
-PACE_MIN_SEC = 4 * 60         # below this the window is too short to trust
+DEFAULT_WEIGHT = 15 * 60
+SPEED_CHANGE_WEIGHT = 5 * 60
 PACE_LIMITS = (0.25, 4.0)
-MAX_SAMPLES = 400
 
 
 def object_key(name):
@@ -62,7 +60,7 @@ def parse(lines):
     them the estimate would be a guess, and the caller keeps its old one.
     """
     pieces = []
-    pending = []          # pieces since the last M73: [start, end, owner]
+    pending = []          # pieces since the last R drop: [start, end, owner]
     owner = ""
     piece_start = 0
     last_r = None
@@ -85,10 +83,14 @@ def parse(lines):
         if head.startswith(b"M73"):
             match = M73_RE.match(line.lstrip())
             if match:
-                close(begin)
                 r = float(match.group(1)) * 60.0
+                # Orca also emits M73 on percentage ticks. Closing here would
+                # charge the entire minute to the bytes after the last tick.
+                if last_r is not None and r >= last_r:
+                    continue
+                close(begin)
                 # Before the first mark the slicer has not started counting.
-                spend(max(0.0, last_r - r) if last_r is not None else 0.0)
+                spend(last_r - r if last_r is not None else 0.0)
                 last_r = r
                 piece_start = begin
         elif head.startswith(b"EXCLUDE_OBJECT_"):
@@ -112,55 +114,44 @@ class Estimator(object):
 
     def __init__(self, profile):
         self.profile = profile
-        self.samples = collections.deque(maxlen=MAX_SAMPLES)  # (actual, position)
+        self._reset()
+
+    def _reset(self):
         self.speed = None
-        self.pace = None          # the pace the last answer was built on
-        self.pace_before = None   # ...and the one in force before a speed change
-        self.speed_before = None
-
-    def _pace(self, samples, excluded):
-        if len(samples) < 2:
-            return None
-        (a0, p0), (a1, p1) = samples[0], samples[-1]
-        actual = a1 - a0
-        slicer = (self.profile.remaining(p0, excluded)
-                  - self.profile.remaining(p1, excluded))
-        if actual < PACE_MIN_SEC or slicer < 30:
-            return None
-        return actual / slicer
-
-    def _whole_job_pace(self, elapsed, position, excluded=()):
-        done = (self.profile.remaining(0, excluded)
-                - self.profile.remaining(position, excluded))
-        return elapsed / done if done >= 5 * 60 and elapsed > 0 else None
+        self.excluded = frozenset()
+        self.pace = self.prior_pace = 1.0
+        self.prior_weight = DEFAULT_WEIGHT
+        self.start = (0, 0)
+        self.last = (0, 0)
 
     def update(self, elapsed, position, speed=100, excluded=(), paused=False):
         """Seconds still to print. ``elapsed`` is Klipper's print_duration."""
+        excluded = frozenset(object_key(name) for name in (excluded or ()))
+        left = self.profile.remaining(position, excluded)
         if paused:
-            return int(self.profile.remaining(position, excluded) * (self.pace or 1.0))
-        speed = speed or 100
-        if self.speed is not None and speed != self.speed:
-            # A new speed makes older samples describe a different machine.
-            self.pace_before, self.speed_before = self.pace, self.speed
-            self.samples.clear()
-        self.speed = speed
-        if self.samples and position < self.samples[-1][1]:
-            self.samples.clear()          # the file was restarted
-        # Repeated polls during a pause must not evict the pace window.
-        if (not self.samples or position != self.samples[-1][1]
-                or elapsed > self.samples[-1][0]):
-            self.samples.append((elapsed, position))
-        while (len(self.samples) > 2
-               and elapsed - self.samples[0][0] > PACE_WINDOW_SEC):
-            self.samples.popleft()
+            return int(left * self.pace)
 
-        pace = self._pace(list(self.samples), excluded)
-        if pace is None and self.pace_before:
-            # Until the new speed has been watched for a few minutes, assume
-            # time scales with it. Not exact - acceleration limits and minimum
-            # layer time do not scale - but the measured pace takes over soon.
-            pace = self.pace_before * self.speed_before / float(speed)
-        if pace is None:
-            pace = self._whole_job_pace(elapsed, position, excluded) or 1.0
+        speed = speed or 100
+        if position < self.last[1] or elapsed < self.last[0]:
+            self._reset()  # file restarted
+        if self.speed is not None and speed != self.speed:
+            self.prior_pace = self.pace * self.speed / float(speed)
+            self.prior_weight = SPEED_CHANGE_WEIGHT
+            self.start = (elapsed, position)
+        elif excluded != self.excluded:
+            # Earlier elapsed time may include work on now-excluded objects,
+            # even when we first connect partway through a print.
+            self.prior_pace = self.pace
+            self.prior_weight = DEFAULT_WEIGHT
+            self.start = (elapsed, position)
+        self.speed = speed
+        self.excluded = excluded
+        self.last = (elapsed, position)
+
+        a0, p0 = self.start
+        actual = elapsed - a0
+        slicer = self.profile.remaining(p0, excluded) - left
+        # A short local slowdown should not dominate hours of remaining work.
+        pace = (actual + self.prior_weight * self.prior_pace) / (slicer + self.prior_weight)
         self.pace = max(PACE_LIMITS[0], min(PACE_LIMITS[1], pace))
-        return int(self.profile.remaining(position, excluded) * self.pace)
+        return int(left * self.pace)
