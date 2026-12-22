@@ -30,6 +30,21 @@ FAN_LEVELS = (0, 25, 50, 75, 100)
 FAN_HUMAN = {"ModelFan": "обдув детали", "BoxFan": "вытяжка",
              "AuxiliaryFan": "приток"}
 
+STATE_NAMES_RU = {
+    "idle": "свободен",
+    "homing": "базируется",
+    "pausing": "встаёт на паузу",
+    "paused": "на паузе",
+    "stopping": "останавливается",
+    "stopped": "остановлен",
+    "ready": "готов",
+    "resuming": "продолжает",
+    "printing": "печатает",
+    "heating": "Прогрев",
+    "preparing": "подготовка",
+    "calibrating": "калибруется",
+}
+
 MACRO_UI = {
     "CALIBRATE_BED_60": (
         "Стол на 60 °C · PLA",
@@ -187,12 +202,13 @@ def done_text(snapshot):
     took = hhmm(snapshot.get("CurrentTicks") or snapshot.get("TotalTicks") or 0)
     layers = snapshot.get("TotalLayer")
     tail = (" · %d %s" % (layers, plural(layers, "слой", "слоя", "слоёв"))) if layers else ""
-    return "✅ <b>Печать закончена</b>\n<i>%s</i>\nзаняло %s%s" % (filename, took, tail)
+    return "✅ <b>Печать закончена</b>\n<i>%s</i>\nзаняло %s%s" % (
+        html.escape(str(filename)), took, tail)
 
 
 def cancelled_text(snapshot, reached):
     return ("⏹ <b>Печать остановлена</b>\n📄 <i>%s</i>\nна %s%%, слой %s из %s"
-            % (snapshot.get("Filename", "—"), reached,
+            % (html.escape(str(snapshot.get("Filename", "—"))), reached,
                snapshot.get("CurrentLayer", "?"), snapshot.get("TotalLayer", "?")))
 
 
@@ -228,6 +244,19 @@ def stall_header(status, code):
 
 # ------------------------------------------------------------------ status text
 
+def _is_preparing(status, print_info, code):
+    if print_info.get("Preparing"):
+        return True
+    if (code != ps.STATUS_PRINTING or print_info.get("CurrentLayer") != 0
+            or (print_info.get("Progress") or 0) != 0):
+        return False
+    nozzle_heating = ((status.get("TempTargetNozzle") or 0)
+                      > (status.get("TempOfNozzle") or 0) + 2)
+    bed_heating = ((status.get("TempTargetHotbed") or 0)
+                   > (status.get("TempOfHotbed") or 0) + 2)
+    return nozzle_heating or bed_heating
+
+
 def render(status, online, printer_name, header="", detailed=False,
            maintenance_line="", now=None, tz=None):
     """The single status message.
@@ -245,12 +274,16 @@ def render(status, online, printer_name, header="", detailed=False,
         lines = []
         if header:
             lines.append(header)
-        lines.append("<b>%s</b>\nНет данных от принтера." % printer_name)
+        lines.append("<b>%s</b>\nНет данных от принтера."
+                     % html.escape(str(printer_name)))
         return "\n".join(lines)
 
     print_info = status.get("PrintInfo") or {}
     code = print_info.get("Status")
-    name, icon = ps.state_meta(code)
+    fallback_name, icon = ps.state_meta(code)
+    raw_name = print_info.get("status_name") or fallback_name
+    name = STATE_NAMES_RU.get(str(raw_name).strip().lower(), str(raw_name))
+    preparing = _is_preparing(status, print_info, code)
 
     # An unknown code on an unfinished job is almost certainly a pause or a
     # stop. Saying so is more honest than frightening the user with
@@ -260,6 +293,8 @@ def render(status, online, printer_name, header="", detailed=False,
             name, icon = "готовится, код %s" % code, "🔧"
         elif (print_info.get("Progress") or 0) < 100:
             name, icon = "встал, код %s" % code, "⏸"
+    if preparing:
+        name, icon = "Прогрев", "🔥"
     if not online:
         name, icon = "связь потеряна", "🔌"
 
@@ -278,9 +313,8 @@ def render(status, online, printer_name, header="", detailed=False,
     # The summary goes first. Telegram shows the start of a caption in the
     # pinned-message strip and in the chat list, so the most informative thing
     # belongs there.
-    summary = "%s <b>%s</b> · %s" % (icon, printer_name, name)
-    if filename and online:
-        summary += " · %s%%" % print_info.get("Progress", 0)
+    summary = "%s <b>%s</b> · %s" % (
+        icon, html.escape(str(printer_name)), html.escape(name))
     top.append(summary)
     # The code alone is not actionable. Klipper says why it stopped, so that
     # line goes directly under the summary where it will be read first.
@@ -289,7 +323,7 @@ def render(status, online, printer_name, header="", detailed=False,
         if reason:
             top.append("🛑 <i>%s</i>" % html.escape(reason))
     if filename:
-        top.append("📄 <i>%s</i>" % filename)
+        top.append("📄 <i>%s</i>" % html.escape(str(filename)))
     # The camera is deliberately not shown here: a third emoji pushed the line
     # onto a second row. It is reference information and lives in details.
     top.append("%s сопло %s · %s стол %s" % (
@@ -321,7 +355,7 @@ def render(status, online, printer_name, header="", detailed=False,
                        % (hhmm(print_info.get("CurrentTicks", 0)),
                           hhmm(print_info.get("TotalTicks", 0))))
         if status.get("CurrenCoord"):
-            pos.append("📍 <code>%s</code>" % status["CurrenCoord"])
+            pos.append("📍 <code>%s</code>" % html.escape(str(status["CurrenCoord"])))
         blocks.append(pos)
 
     # -- maintenance: its own line, only when it is nearly due ------------
@@ -331,12 +365,16 @@ def render(status, online, printer_name, header="", detailed=False,
     # -- the important part: right against the buttons --------------------
     if filename:
         left = (print_info.get("TotalTicks") or 0) - (print_info.get("CurrentTicks") or 0)
+        remaining = ("уточняется" if code == ps.STATUS_PRINTING and left <= 0
+                     else hhmm(left))
+        if preparing:
+            remaining += " (+прогрев)"
         blocks.append([
             "%s <b>%s%%</b>" % (bar(print_info.get("Progress"), code),
                                 print_info.get("Progress", 0)),
             "🧱 слой %s из %s · ⏳ ещё %s"
             % (print_info.get("CurrentLayer", "?"),
-               print_info.get("TotalLayer", "?"), hhmm(left)),
+               print_info.get("TotalLayer", "?"), remaining),
         ])
         # Only while it prints: on a pause the finish moves with every minute,
         # and a clock time that is already wrong is worse than none.
@@ -352,87 +390,123 @@ def render(status, online, printer_name, header="", detailed=False,
 
 # ------------------------------------------------------------------ keyboards
 
+def _visible_actions(status, allowed):
+    """READ_ACTIONS also contains COSMOS probes, which stock SDCP lacks."""
+    if "Moonraker" not in status:
+        allowed = allowed - {backend.DIAGNOSTICS, backend.HISTORY,
+                             backend.HEIGHT_MAP, backend.MACROS}
+    return allowed
+
+
 def kb_main(status, allow_control=True, detailed=False, maintenance=(False, False),
             allowed=None, scheduled=0):
-    """The keyboard under the status message.
-
-    Every button edits this same message and sends nothing new: otherwise new
-    messages pile up below and the status drifts out of reach.
-
-    ``maintenance`` is (show, due) from printer_state.maintenance_status.
-
-    Note what is NOT here: the support button. The status message is the one
-    the user looks at twenty times a print, and a donation ask on it would be
-    exactly the nagging this project refuses to do. It lives on /help.
-    """
+    """A short phone keyboard; secondary actions live in ``kb_tools``."""
     status = status or {}
     print_info = status.get("PrintInfo") or {}
     code = print_info.get("Status")
     printing = code == ps.STATUS_PRINTING
     paused = code in ps.STATUS_PAUSED
     # A cancelled/completed Moonraker job can retain its old filename and
-    # layer number indefinitely.  Controls must follow the live state, never
-    # that stale metadata.
+    # layer number indefinitely. Controls must follow the live state instead.
     busy = (bool(print_info.get("Filename")) and code not in ps.STATUS_DONE
             and code not in (None, 0, 77))
     if allowed is None:
         allowed = (backend.SDCP_CONTROL_ACTIONS | backend.READ_ACTIONS
                    if allow_control else backend.READ_ACTIONS)
-    else:
-        allowed = frozenset(allowed)
+    allowed = _visible_actions(status, frozenset(allowed))
 
-    rows = [[{"text": "🔄 Обновить", "callback_data": "refresh"},
-             {"text": "🔼 Кратко" if detailed else "ℹ️ Подробнее",
-              "callback_data": "brief" if detailed else "details"}]]
-    ctl = []
-    if allow_control:
+    second = {"text": "🔼 Кратко" if detailed else "ℹ️ Подробнее",
+              "callback_data": "brief" if detailed else "details"}
+    if not detailed and not busy and backend.FILES in allowed:
+        second = {"text": "📂 Файлы", "callback_data": "files"}
+    rows = [[{"text": "🔄 Обновить", "callback_data": "refresh"}, second]]
+
+    if allow_control and busy:
+        ctl = []
         if printing and backend.PAUSE in allowed:
             ctl.append({"text": "⏸ Пауза", "callback_data": "ask:pause"})
         elif paused and backend.RESUME in allowed:
             ctl.append({"text": "▶️ Продолжить", "callback_data": "ask:resume"})
-        if busy and backend.CANCEL in allowed:
+        if backend.CANCEL in allowed:
             ctl.append({"text": "⏹ Стоп", "callback_data": "ask:stop"})
         if ctl:
             rows.append(ctl)
         if ((printing or paused) and backend.EXCLUDE_OBJECT in allowed
                 and len(active_objects(status)) > 1):
-            rows.append([{"text": "✂️ Убрать объект",
-                          "callback_data": "objects"}])
-        settings = []
-        lit = ((status.get("LightStatus") or {}).get("SecondLight") == 1)
-        if backend.LIGHT in allowed:
-            settings.append({"text": "💡 Свет выкл" if lit else "💡 Свет вкл",
-                             "callback_data": "light"})
-        if backend.SPEED in allowed:
-            settings.append({"text": "⚡ Скорость", "callback_data": "menu:speed"})
-        if backend.TEMPERATURE in allowed:
-            settings.append({"text": "🌡 Нагрев", "callback_data": "menu:temp"})
-        if settings:
-            rows.append(settings)
-    files_row = [{"text": "📂 Файлы", "callback_data": "files"}]
-    if backend.DIAGNOSTICS in allowed:
-        files_row.append({"text": "🩺 Диагностика", "callback_data": "diag"})
-    if backend.FANS in allowed:
-        files_row.append({"text": "🌀 Вентиляторы", "callback_data": "menu:fans"})
-    rows.append(files_row)
-    cosmos = []
-    if backend.HEIGHT_MAP in allowed:
-        cosmos.append({"text": "🗺 Карта стола", "callback_data": "mesh"})
-    if backend.HISTORY in allowed:
-        cosmos.append({"text": "🧾 История", "callback_data": "history"})
-    if backend.MACROS in allowed:
-        cosmos.append({"text": "🧩 Макросы", "callback_data": "macros"})
-    if cosmos:
-        rows.append(cosmos)
-    if scheduled:
-        rows.append([{"text": "⏰ Запланировано: %d" % scheduled,
-                      "callback_data": "plan"}])
+            rows.append([{"text": "✂️ Убрать объект", "callback_data": "objects"}])
 
-    show_maint, due = maintenance
+    settings = []
+    lit = ((status.get("LightStatus") or {}).get("SecondLight") == 1)
+    if allow_control and backend.LIGHT in allowed:
+        settings.append({"text": "💡 Свет выкл" if lit else "💡 Свет вкл",
+                         "callback_data": "light"})
+    if allow_control and busy and backend.SPEED in allowed:
+        settings.append({"text": "⚡ Скорость", "callback_data": "menu:speed"})
+    if allow_control and not busy and backend.TEMPERATURE in allowed:
+        settings.append({"text": "🔥 Нагрев", "callback_data": "menu:temp"})
+    if settings:
+        rows.append(settings)
+
+    tools = {"text": "🧰 Ещё ▸", "callback_data": "menu:tools"}
+    if busy:
+        tail = []
+        if allow_control and backend.TEMPERATURE in allowed:
+            tail.append({"text": "🔥 Нагрев", "callback_data": "menu:temp"})
+        tail.append(tools)
+        rows.append(tail)
+    else:
+        if scheduled:
+            rows.append([{"text": "⏰ Запланировано: %d" % scheduled,
+                          "callback_data": "plan"}])
+            rows.append([tools])
+        else:
+            tail = []
+            if backend.START in allowed and "Moonraker" in status:
+                tail.append({"text": "⏰ Отложить", "callback_data": "plan"})
+            tail.append(tools)
+            rows.append(tail)
+    return rows
+
+
+def kb_tools(status=None, allow_control=True, allowed=None,
+             maintenance=(False, False)):
+    """Secondary actions, capped at two full-width buttons per phone row."""
+    status = status or {}
+    if allowed is None:
+        allowed = (backend.SDCP_CONTROL_ACTIONS | backend.READ_ACTIONS
+                   if allow_control else backend.READ_ACTIONS)
+    allowed = _visible_actions(status, frozenset(allowed))
+    rows = []
+
+    row = []
+    if backend.DIAGNOSTICS in allowed:
+        row.append({"text": "🩺 Диагностика", "callback_data": "diag"})
+    if backend.FANS in allowed:
+        row.append({"text": "🌀 Вентиляторы", "callback_data": "menu:fans"})
+    if row:
+        rows.append(row)
+
+    row = []
+    if backend.HEIGHT_MAP in allowed:
+        row.append({"text": "🗺 Карта стола", "callback_data": "mesh"})
+    if backend.HISTORY in allowed:
+        row.append({"text": "🧾 История", "callback_data": "history"})
+    if row:
+        rows.append(row)
+
+    row = []
+    if backend.MACROS in allowed:
+        row.append({"text": "🧩 Макросы", "callback_data": "macros"})
+    if backend.FILES in allowed:
+        row.append({"text": "📂 Файлы", "callback_data": "files"})
+    if row:
+        rows.append(row)
+
+    show_maint, _due = maintenance
     if show_maint:
-        rows.append([{"text": "🧰 Смазал, сбросить счётчик" if due else "🧰 Уже смазал",
-                      "callback_data": "maint:done"}])
-    rows.append([{"text": "❔ О проекте", "callback_data": "help"}])
+        rows.append([{"text": "🧰 Уже смазал", "callback_data": "maint:done"}])
+    rows.append([{"text": "ℹ️ О проекте", "callback_data": "help"},
+                 {"text": "⬅️ Назад", "callback_data": "refresh"}])
     return rows
 
 

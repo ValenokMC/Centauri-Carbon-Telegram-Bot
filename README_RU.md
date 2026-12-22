@@ -144,7 +144,7 @@ Telegram. Токен, chat_id и адрес принтера не покидаю
 | | Статус |
 |---|---|
 | Elegoo Centauri Carbon (1-е поколение), прошивка **V1.4.49** | ✅ Проверено |
-| Elegoo Centauri Carbon (1-е поколение), **OpenCentauri/COSMOS** | 🧪 Backend Moonraker покрыт автотестами; проверка на принтере ещё впереди |
+| Elegoo Centauri Carbon (1-е поколение), **OpenCentauri/COSMOS** | ✅ Проверено на реальном принтере; backend Moonraker покрыт автотестами |
 | Другие прошивки Centauri Carbon | ⚠️ Скорее всего работает, не проверялось |
 | **Elegoo Centauri Carbon 2** | ❌ **Не поддерживается** — другой протокол |
 | Любой другой принтер | ❌ Не поддерживается, не проверялось |

@@ -63,7 +63,7 @@ def show_files(bot, chat, mid=None, is_photo=False, force_new=False):
         files = list(bot.files or [])
         file_info = dict(bot.file_info or {})
     if not files:
-        text = "Список файлов получить не вышло (%s)." % info
+        text = "Список файлов получить не вышло (%s)." % escape(str(info))
         if force_new:
             bot.refresh_main(force_new=True, text=text, keyboard=bot.keyboard())
         elif mid:
@@ -93,19 +93,56 @@ def show_files(bot, chat, mid=None, is_photo=False, force_new=False):
         bot.api.send_message(chat, body, keyboard=rows)
 
 
-def _show_readonly(bot, chat, mid, is_photo, force_new, text, keyboard, photo=None):
+def _show_readonly(bot, chat, mid, is_photo, force_new, text, keyboard, photo=None,
+                   cache_key=None):
+    remember = getattr(bot, "remember_photo_file_id", None)
+    if cache_key is not None and remember and photo:
+        return _show_cached_photo(bot, chat, mid, is_photo, force_new, text,
+                                  keyboard, photo, cache_key, remember)
     if force_new:
-        bot.refresh_main(force_new=True, text=text, keyboard=keyboard, photo=photo)
-    elif mid:
-        bot.edit_main_from_callback(mid, text, keyboard=keyboard, photo=photo,
-                                    is_photo=is_photo)
-    else:
-        bot.api.send_message(chat, text, keyboard=keyboard, photo=photo)
+        return bot.refresh_main(force_new=True, text=text, keyboard=keyboard, photo=photo)
+    if mid:
+        return bot.edit_main_from_callback(mid, text, keyboard=keyboard, photo=photo,
+                                           is_photo=is_photo)
+    return bot.api.send_message(chat, text, keyboard=keyboard, photo=photo)
+
+
+def _show_cached_photo(bot, chat, mid, is_photo, force_new, text, keyboard,
+                       photo, cache_key, remember):
+    """Keep one main message and retain Telegram's id for an uploaded image."""
+    with bot.main_lock:
+        tracked_mid = storage.message_id()
+        target_mid = None if force_new else (tracked_mid or mid)
+        if target_mid:
+            resp = bot.api.edit_message(chat, target_mid, text, keyboard=keyboard,
+                                        photo=photo, is_photo=is_photo)
+            if resp.get("ok") or "not modified" in str(resp.get("description")):
+                storage.set_message_id(target_mid)
+                remember(cache_key, resp)
+                for stale_mid in {tracked_mid, mid}:
+                    if stale_mid and stale_mid != target_mid:
+                        bot.api.delete_message(chat, stale_mid)
+                return target_mid
+
+        resp = bot.api.send_message(chat, text, keyboard=keyboard, photo=photo)
+        if not resp.get("ok"):
+            return None
+        new_mid = resp["result"]["message_id"]
+        storage.set_message_id(new_mid)
+        remember(cache_key, resp)
+        for stale_mid in {tracked_mid, mid}:
+            if stale_mid and stale_mid != new_mid:
+                if not bot.api.delete_message(chat, stale_mid).get("ok"):
+                    retire = getattr(bot, "_retire", None)
+                    if retire:
+                        retire(stale_mid)
+        return new_mid
 
 
 def show_history(bot, chat, mid=None, is_photo=False, force_new=False):
     ok, result = bot.history()
-    text = ui.history_text(result) if ok else "⚠️ Историю получить не вышло: %s" % result
+    text = (ui.history_text(result) if ok
+            else "⚠️ Историю получить не вышло: %s" % escape(str(result)))
     _show_readonly(bot, chat, mid, is_photo, force_new, text, ui.kb_back())
 
 
@@ -113,21 +150,30 @@ def show_mesh(bot, chat, mid=None, is_photo=False, force_new=False):
     ok, result = bot.bed_mesh()
     if not ok:
         _show_readonly(bot, chat, mid, is_photo, force_new,
-                       "⚠️ Карту стола получить не вышло: %s" % result, ui.kb_back())
+                       "⚠️ Карту стола получить не вышло: %s" % escape(str(result)),
+                       ui.kb_back())
         return
+    cache_key = None
     try:
-        photo = heightmap.render(result["points"])
+        cached = getattr(bot, "cached_mesh_photo", None)
+        if cached:
+            photo, cache_key = cached(result)
+        else:
+            photo = heightmap.render(result["points"])
         text = ui.height_map_text(result)
     except (KeyError, TypeError, ValueError) as e:
-        photo, text = None, "⚠️ Сохранённая сетка стола некорректна: %s" % e
-    _show_readonly(bot, chat, mid, is_photo, force_new, text, ui.kb_back(), photo=photo)
+        photo, text = None, "⚠️ Сохранённая сетка стола некорректна: %s" % escape(str(e))
+        cache_key = None
+    _show_readonly(bot, chat, mid, is_photo, force_new, text, ui.kb_back(),
+                   photo=photo, cache_key=cache_key)
 
 
 def show_macros(bot, chat, mid=None, is_photo=False, force_new=False):
     ok, names = bot.macros()
     if not ok:
         _show_readonly(bot, chat, mid, is_photo, force_new,
-                       "⚠️ Макросы получить не вышло: %s" % names, ui.kb_back())
+                       "⚠️ Макросы получить не вышло: %s" % escape(str(names)),
+                       ui.kb_back())
         return
     enabled = ui.macro_order(name for name in names if bot.macro_allowed(name))
     refs = bot.prepare_macro_choices(enabled)
@@ -140,7 +186,8 @@ def show_bed_calibration(bot, chat, mid=None, is_photo=False, force_new=False):
     ok, names = bot.macros()
     if not ok:
         _show_readonly(bot, chat, mid, is_photo, force_new,
-                       "⚠️ Макросы получить не вышло: %s" % names, ui.kb_back())
+                       "⚠️ Макросы получить не вышло: %s" % escape(str(names)),
+                       ui.kb_back())
         return
     enabled = ui.macro_order(name for name in names
                              if name in ui.BED_CALIB_MACROS and bot.macro_allowed(name))
@@ -158,12 +205,14 @@ def show_objects(bot, chat, mid=None, is_photo=False, force_new=False):
     ok, state = bot.exclude_objects()
     if not ok:
         _show_readonly(bot, chat, mid, is_photo, force_new,
-                       "⚠️ Объекты получить не вышло: %s" % state, ui.kb_back())
+                       "⚠️ Объекты получить не вышло: %s" % escape(str(state)),
+                       ui.kb_back())
         return
     names = list(state.get("Objects") or [])
     excluded = set(state.get("ExcludedObjects") or [])
     active = [name for name in names if name not in excluded]
     photo = None
+    cache_key = None
     if state.get("PrintState") not in ("printing", "paused"):
         text = "✂️ Сейчас нет активной печати с отдельными объектами."
         rows = ui.kb_back()
@@ -177,11 +226,16 @@ def show_objects(bot, chat, mid=None, is_photo=False, force_new=False):
                    "label": labels[name]} for name in active]
         refs = bot.prepare_object_choices(values)
         try:
-            photo = objectmap.render(names, state.get("Shapes") or {},
-                                     excluded, state.get("CurrentObject") or "")
+            cached = getattr(bot, "cached_objects_photo", None)
+            if cached:
+                photo, cache_key = cached(state)
+            else:
+                photo = objectmap.render(names, state.get("Shapes") or {},
+                                         excluded, state.get("CurrentObject") or "")
         except (KeyError, TypeError, ValueError) as e:
             log.info("object map not drawn: %s", e)
             state = dict(state, Shapes={})
+            cache_key = None
         text = ui.objects_text(state)
         if photo and len(text) > CAPTION_LIMIT:
             # A caption holds 1024 characters; the buttons carry the names anyway.
@@ -189,7 +243,8 @@ def show_objects(bot, chat, mid=None, is_photo=False, force_new=False):
                     "Номера на кнопках — те же, что на схеме стола."
                     % (len(active), len(names)))
         rows = ui.kb_objects(active, refs, state.get("CurrentObject") or "", names)
-    _show_readonly(bot, chat, mid, is_photo, force_new, text, rows, photo=photo)
+    _show_readonly(bot, chat, mid, is_photo, force_new, text, rows, photo=photo,
+                   cache_key=cache_key)
 
 
 def handle_callback(bot, query):
@@ -258,7 +313,8 @@ def handle_callback(bot, query):
     if data == "diag":
         bot.api.answer_callback(query["id"], "Проверяю COSMOS…")
         ok, result = bot.diagnostics()
-        text = ui.diagnostics_text(result) if ok else "⚠️ Диагностика не прошла: %s" % result
+        text = (ui.diagnostics_text(result) if ok
+                else "⚠️ Диагностика не прошла: %s" % escape(str(result)))
         bot.edit_main_from_callback(mid, text, keyboard=bot.keyboard(),
                                     is_photo=is_photo)
         return
@@ -385,6 +441,10 @@ def _submenu(bot, which):
         return ui.kb_temp()
     if which == "fans":
         return ui.kb_fans(_fan_current(bot), {})
+    if which == "tools":
+        show, _line, due = bot.maintenance_view()
+        return ui.kb_tools(status, allowed=bot.allowed_actions(),
+                           maintenance=(show, due))
     return bot.keyboard()
 
 
@@ -589,21 +649,21 @@ def _do_action(bot, chat, mid, query, what):
         note = CONTROL_OFF
     elif action == backend.PAUSE:
         ok, info = bot.perform(backend.PAUSE)
-        note = "⏸ Команда паузы принята.\n\n" if ok else "⚠️ Пауза не прошла (%s).\n\n" % info
+        note = "⏸ Команда паузы принята.\n\n" if ok else "⚠️ Пауза не прошла (%s).\n\n" % escape(str(info))
     elif action == backend.RESUME:
         ok, info = bot.perform(backend.RESUME)
         note = "▶️ Команда продолжения принята.\n\n" if ok \
-            else "⚠️ Не продолжилось (%s).\n\n" % info
+            else "⚠️ Не продолжилось (%s).\n\n" % escape(str(info))
     elif action == backend.CANCEL:
         ok, info = bot.perform(backend.CANCEL)
         note = "⏹ Команда остановки принята.\n\n" if ok \
-            else "⚠️ Не остановилось (%s).\n\n" % info
+            else "⚠️ Не остановилось (%s).\n\n" % escape(str(info))
     elif what.startswith("print:"):
         token = what.split(":", 1)[1]
         path = bot.consume_print_confirmation(token)
         if path:
             ok, info = bot.perform(backend.START, path)
-            note = "🖨 Печать запущена.\n\n" if ok else "⚠️ Не запустилось (%s).\n\n" % info
+            note = "🖨 Печать запущена.\n\n" if ok else "⚠️ Не запустилось (%s).\n\n" % escape(str(info))
         else:
             note = "⚠️ Подтверждение устарело. Выбери файл заново.\n\n"
     elif what.startswith("sched:"):
@@ -627,7 +687,7 @@ def _do_action(bot, chat, mid, query, what):
                 bot.cancel_scheduled(job["id"])
                 note = "🖨 Печать запущена.\n\n"
             else:
-                note = "⚠️ Не запустилось (%s).\n\n" % info
+                note = "⚠️ Не запустилось (%s).\n\n" % escape(str(info))
     elif what.startswith("delete:"):
         token = what.split(":", 1)[1]
         path = bot.consume_delete_confirmation(token)
@@ -638,7 +698,7 @@ def _do_action(bot, chat, mid, query, what):
                 note = "⚠️ Файл текущей печати удалить нельзя.\n\n"
             else:
                 ok, info = bot.perform(backend.DELETE, path)
-                note = "🗑 Файл удалён.\n\n" if ok else "⚠️ Удаление не прошло (%s).\n\n" % info
+                note = "🗑 Файл удалён.\n\n" if ok else "⚠️ Удаление не прошло (%s).\n\n" % escape(str(info))
         else:
             note = "⚠️ Подтверждение устарело. Открой файлы заново.\n\n"
     elif what.startswith("delall:"):
@@ -681,7 +741,7 @@ def _do_action(bot, chat, mid, query, what):
         else:
             ok, info = bot.perform(backend.PROMPT, gcode)
             note = ("🖐 Отправлено принтеру.\n\n" if ok
-                    else "⚠️ Не прошло: %s\n\n" % info)
+                    else "⚠️ Не прошло: %s\n\n" % escape(str(info)))
         with bot.lock:
             bot.prompt_shown = None
     elif what.startswith("macro:"):
@@ -692,12 +752,12 @@ def _do_action(bot, chat, mid, query, what):
         else:
             ok, info = bot.perform(backend.RUN_MACRO, name)
             note = "🧩 Действие «%s» запущено.\n\n" % escape(ui.macro_label(name)) \
-                if ok else "⚠️ Макрос не запустился (%s).\n\n" % info
+                if ok else "⚠️ Макрос не запустился (%s).\n\n" % escape(str(info))
     elif action in {backend.LIGHT, backend.SPEED, backend.TEMPERATURE, backend.FANS}:
         ok, info = bot.perform(action, value)
         names = {backend.LIGHT: "💡 Свет", backend.SPEED: "⚡ Скорость",
                  backend.TEMPERATURE: "🌡 Нагрев", backend.FANS: "🌀 Вентиляторы"}
-        note = "%s: команда принята.\n\n" % names[action] if ok else "⚠️ Команда не принялась (%s).\n\n" % info
+        note = "%s: команда принята.\n\n" % names[action] if ok else "⚠️ Команда не принялась (%s).\n\n" % escape(str(info))
     bot.api.answer_callback(query["id"], note or "Готово")
     time.sleep(SETTLE_AFTER_ACTION_SEC)
     # Answering the same callback twice is refused by Telegram with "query is
@@ -748,7 +808,9 @@ def handle_message(bot, message):
         return
     elif text.startswith("/diag") or text.startswith("/diagnostics"):
         ok, result = bot.diagnostics()
-        bot.api.send_message(chat, ui.diagnostics_text(result) if ok else "⚠️ Диагностика не прошла: %s" % result)
+        bot.api.send_message(
+            chat, ui.diagnostics_text(result) if ok
+            else "⚠️ Диагностика не прошла: %s" % escape(str(result)))
     elif text.startswith("/mesh"):
         show_mesh(bot, chat, force_new=True)
         return

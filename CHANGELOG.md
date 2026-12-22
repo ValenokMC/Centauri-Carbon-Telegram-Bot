@@ -67,6 +67,18 @@ this project uses [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- The automatic night light-off and scheduled starts use the configured local
+  timezone instead of silently applying UTC to the owner's wall-clock time.
+- COSMOS time estimates recover after temporary metadata or G-code read
+  failures, account for removed objects in the measured pace and keep paused
+  polling from distorting that pace. An unknown remaining time is shown as
+  "уточняется" rather than a misleading "1 мин".
+- Dynamic printer, file, object, macro and error text is escaped in Telegram
+  HTML. The progress percentage appears only next to the progress bar, and the
+  layer-zero heating phase is labelled "Прогрев" with a heating note by the ETA.
+- Transient polling, camera and Telegram upload failures are handled with
+  bounded retries and a fresh connection where needed, without stopping status
+  updates or repeatedly blocking on a stalled photo upload.
 - Object removal was never offered for models whose names are not in Latin
   letters. Orca names objects after the model file, so a Cyrillic file name
   hid the button. Any alphabet is now accepted; whitespace and the characters
@@ -78,6 +90,13 @@ this project uses [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- The mobile status keyboard keeps the main print controls to four compact rows
+  and moves diagnostics, fans, bed mesh, history, macros, maintenance and project
+  information into a two-column Tools menu. Stock SDCP no longer advertises
+  COSMOS-only actions, and all previous callback actions remain accepted.
+- Bed-mesh and object-map images are cached by their source data. Telegram photo
+  ids are reused after the first upload, with fresh rendering as a compatibility
+  fallback.
 - Object removal has its own ✂️ icon instead of sharing 🧩 with macros.
 - The "printer cooled down" notice repeats the frame taken when the print
   ended, with the bed still up, instead of a fresh frame of the lowered bed.
